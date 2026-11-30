@@ -14,16 +14,17 @@ type attachment struct {
 }
 
 type rawMessage struct {
-	Timestamp   time.Time    `json:"timestamp"`
-	ThreadID    string       `json:"threadId"`
-	ThreadName  string       `json:"threadName"`
-	ThreadKind  string       `json:"threadKind"`
-	SenderID    string       `json:"senderId"`
-	SenderName  string       `json:"senderName"`
-	Text        string       `json:"text"`
-	MessageID   string       `json:"messageId"`
-	Attachments []attachment `json:"attachments,omitempty"`
-	IsFromSelf  bool         `json:"isFromSelf"`
+	Timestamp      time.Time    `json:"timestamp"`
+	ThreadID       string       `json:"threadId"`
+	ThreadName     string       `json:"threadName"`
+	ThreadKind     string       `json:"threadKind"`
+	SenderID       string       `json:"senderId"`
+	SenderName     string       `json:"senderName"`
+	Text           string       `json:"text"`
+	MessageID      string       `json:"messageId"`
+	Attachments    []attachment `json:"attachments,omitempty"`
+	IsFromSelf     bool         `json:"isFromSelf"`
+	ThreadArchived bool         `json:"threadArchived,omitempty"`
 }
 
 // conversationThread is the lightweight conversation catalog returned beside
@@ -34,6 +35,7 @@ type conversationThread struct {
 	ThreadID      string    `json:"threadId"`
 	ThreadName    string    `json:"threadName"`
 	ThreadKind    string    `json:"threadKind"`
+	Archived      bool      `json:"archived,omitempty"`
 }
 
 type pairingMethod string

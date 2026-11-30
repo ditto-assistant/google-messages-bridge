@@ -311,13 +311,18 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	conversations, byID, err := s.listConversations(ctx)
+	conversations, byID, archivedByID, err := s.listConversations(ctx)
 	if err != nil {
 		return nil, nil, cursor, err
 	}
 	threads := make([]conversationThread, 0, len(conversations))
+	archivedCount := 0
 	for _, conversation := range conversations {
-		if thread, ok := normalizeConversation(conversation); ok {
+		archived := archivedByID[conversation.GetConversationID()]
+		if archived {
+			archivedCount++
+		}
+		if thread, ok := normalizeConversation(conversation, archived); ok {
 			threads = append(threads, thread)
 		}
 	}
@@ -343,6 +348,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 	}
 	s.logger.Info().
 		Int("listed_conversations", len(conversations)).
+		Int("archived_conversations", archivedCount).
 		Int("catalog_threads", len(threads)).
 		Int("cursor_conversations", len(cursor.ConversationIDs)).
 		Str("cursor_phase", cursor.Phase).
@@ -357,6 +363,12 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		if conversation == nil {
 			conversation = &gmproto.Conversation{ConversationID: conversationID, Name: conversationID}
 		}
+		if isSpamOrDeletedConversation(conversation) {
+			cursor.ConversationIndex++
+			cursor.MessageCursor = ""
+			continue
+		}
+		archived := archivedByID[conversationID]
 		messageCursor, err := decodeMessageCursor(cursor.MessageCursor)
 		if err != nil {
 			return nil, threads, cursor, err
@@ -373,7 +385,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 				oldestReached = true
 				continue
 			}
-			normalized, ok := normalizeMessage(message, conversation)
+			normalized, ok := normalizeMessage(message, conversation, archived)
 			if !ok {
 				continue
 			}
@@ -414,37 +426,56 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 	return messages, threads, cursor, nil
 }
 
-func (s *libGMSession) listConversations(ctx context.Context) ([]*gmproto.Conversation, map[string]*gmproto.Conversation, error) {
+func (s *libGMSession) listConversations(ctx context.Context) ([]*gmproto.Conversation, map[string]*gmproto.Conversation, map[string]bool, error) {
 	folders := []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX,
 		gmproto.ListConversationsRequest_ARCHIVE,
 	}
 	byID := make(map[string]*gmproto.Conversation)
+	archivedByID := make(map[string]bool)
 	for _, folder := range folders {
 		response, err := s.client.ListConversations(ctx, &gmproto.ListConversationsRequest{
 			Count:  conversationPageSize,
 			Folder: folder,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("list %s conversations: %w", folder.String(), err)
+			return nil, nil, nil, fmt.Errorf("list %s conversations: %w", folder.String(), err)
 		}
 		for _, conversation := range response.GetConversations() {
-			if id := strings.TrimSpace(conversation.GetConversationID()); id != "" {
-				byID[id] = conversation
+			if isSpamOrDeletedConversation(conversation) {
+				continue
 			}
+			id := strings.TrimSpace(conversation.GetConversationID())
+			if id == "" {
+				continue
+			}
+			// INBOX is queried first; never let a stale ARCHIVE listing
+			// overwrite an active inbox conversation.
+			if _, exists := byID[id]; exists {
+				continue
+			}
+			byID[id] = conversation
+			archivedByID[id] = isArchivedConversation(conversation, folder)
 		}
 	}
 	conversations := make([]*gmproto.Conversation, 0, len(byID))
 	for _, conversation := range byID {
 		conversations = append(conversations, conversation)
 	}
+	// Prioritize active inbox conversations ahead of archived ones so active
+	// threads are never crowded out of the cap or delayed during backfill.
 	sort.Slice(conversations, func(i, j int) bool {
+		iArchived := archivedByID[conversations[i].GetConversationID()]
+		jArchived := archivedByID[conversations[j].GetConversationID()]
+		if iArchived != jArchived {
+			return !iArchived
+		}
 		return conversations[i].GetLastMessageTimestamp() > conversations[j].GetLastMessageTimestamp()
 	})
 	if len(conversations) > maxCursorConversationIDs {
 		conversations = conversations[:maxCursorConversationIDs]
 	}
-	return conversations, byID, nil
+	return conversations, byID, archivedByID, nil
 }
 
 func (s *libGMSession) Send(ctx context.Context, threadID, text string) (rawMessage, error) {

@@ -7,8 +7,38 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
-func normalizeConversation(conversation *gmproto.Conversation) (conversationThread, bool) {
-	if conversation == nil || strings.TrimSpace(conversation.GetConversationID()) == "" {
+func isSpamOrDeletedConversation(conversation *gmproto.Conversation) bool {
+	if conversation == nil {
+		return true
+	}
+	switch conversation.GetStatus() {
+	case gmproto.ConversationStatus_DELETED,
+		gmproto.ConversationStatus_SPAM_FOLDER,
+		gmproto.ConversationStatus_BLOCKED_FOLDER,
+		gmproto.ConversationStatus_CROSS_COUNTRY_FOLDER:
+		return true
+	default:
+		return false
+	}
+}
+
+func isArchivedConversation(conversation *gmproto.Conversation, folder gmproto.ListConversationsRequest_Folder) bool {
+	if folder == gmproto.ListConversationsRequest_ARCHIVE {
+		return true
+	}
+	if conversation == nil {
+		return false
+	}
+	switch conversation.GetStatus() {
+	case gmproto.ConversationStatus_ARCHIVED, gmproto.ConversationStatus_KEEP_ARCHIVED:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeConversation(conversation *gmproto.Conversation, archived bool) (conversationThread, bool) {
+	if conversation == nil || strings.TrimSpace(conversation.GetConversationID()) == "" || isSpamOrDeletedConversation(conversation) {
 		return conversationThread{}, false
 	}
 	lastMessageAt := time.Unix(0, 0).UTC()
@@ -28,10 +58,11 @@ func normalizeConversation(conversation *gmproto.Conversation) (conversationThre
 		ThreadID:      conversation.GetConversationID(),
 		ThreadName:    threadName(conversation),
 		ThreadKind:    threadKind,
+		Archived:      archived,
 	}, true
 }
 
-func normalizeMessage(message *gmproto.Message, conversation *gmproto.Conversation) (rawMessage, bool) {
+func normalizeMessage(message *gmproto.Message, conversation *gmproto.Conversation, archived bool) (rawMessage, bool) {
 	if message == nil || strings.TrimSpace(message.GetMessageID()) == "" || strings.TrimSpace(message.GetConversationID()) == "" || message.GetTimestamp() <= 0 {
 		return rawMessage{}, false
 	}
@@ -50,16 +81,17 @@ func normalizeMessage(message *gmproto.Message, conversation *gmproto.Conversati
 		threadKind = "group"
 	}
 	return rawMessage{
-		Timestamp:   time.UnixMicro(message.GetTimestamp()).UTC(),
-		ThreadID:    message.GetConversationID(),
-		ThreadName:  threadName(conversation),
-		ThreadKind:  threadKind,
-		SenderID:    senderID,
-		SenderName:  senderName,
-		Text:        text,
-		MessageID:   message.GetMessageID(),
-		Attachments: attachments,
-		IsFromSelf:  fromSelf,
+		Timestamp:      time.UnixMicro(message.GetTimestamp()).UTC(),
+		ThreadID:       message.GetConversationID(),
+		ThreadName:     threadName(conversation),
+		ThreadKind:     threadKind,
+		SenderID:       senderID,
+		SenderName:     senderName,
+		Text:           text,
+		MessageID:      message.GetMessageID(),
+		Attachments:    attachments,
+		IsFromSelf:     fromSelf,
+		ThreadArchived: archived,
 	}, true
 }
 

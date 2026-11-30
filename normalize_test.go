@@ -15,11 +15,11 @@ func TestNormalizeMessage(t *testing.T) {
 		SenderParticipant: &gmproto.Participant{FullName: "Ada", ID: &gmproto.SmallInfo{Number: "+15551234567"}},
 	}
 	conversation := &gmproto.Conversation{ConversationID: "thread-1", Name: "Ada", IsGroupChat: false}
-	got, ok := normalizeMessage(message, conversation)
+	got, ok := normalizeMessage(message, conversation, false)
 	if !ok {
 		t.Fatal("normalizeMessage() rejected a valid message")
 	}
-	if got.Text != "Hello" || got.SenderName != "Ada" || got.SenderID != "+15551234567" || got.ThreadKind != "dm" || !got.Timestamp.Equal(timestamp) {
+	if got.Text != "Hello" || got.SenderName != "Ada" || got.SenderID != "+15551234567" || got.ThreadKind != "dm" || got.ThreadArchived || !got.Timestamp.Equal(timestamp) {
 		t.Fatalf("normalizeMessage() = %#v", got)
 	}
 }
@@ -32,11 +32,11 @@ func TestNormalizeConversationCatalogIncludesOldThreads(t *testing.T) {
 		LastMessageTimestamp: time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC).UnixMicro(),
 	}
 
-	thread, ok := normalizeConversation(conversation)
+	thread, ok := normalizeConversation(conversation, false)
 	if !ok {
 		t.Fatal("expected conversation to be included")
 	}
-	if thread.ThreadID != "conversation-1" || thread.ThreadName != "Family" || thread.ThreadKind != "group" {
+	if thread.ThreadID != "conversation-1" || thread.ThreadName != "Family" || thread.ThreadKind != "group" || thread.Archived {
 		t.Fatalf("thread = %#v", thread)
 	}
 	if !thread.LastMessageAt.Equal(time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC)) {
@@ -45,7 +45,7 @@ func TestNormalizeConversationCatalogIncludesOldThreads(t *testing.T) {
 }
 
 func TestNormalizeConversationCatalogRejectsMissingIdentity(t *testing.T) {
-	if _, ok := normalizeConversation(&gmproto.Conversation{}); ok {
+	if _, ok := normalizeConversation(&gmproto.Conversation{}, false); ok {
 		t.Fatal("expected empty conversation to be rejected")
 	}
 }
@@ -54,12 +54,51 @@ func TestNormalizeConversationCatalogKeepsThreadWithoutTimestamp(t *testing.T) {
 	thread, ok := normalizeConversation(&gmproto.Conversation{
 		ConversationID: "conversation-old",
 		Name:           "Archived friend",
-	})
+	}, true)
 	if !ok {
 		t.Fatal("expected identified conversation without timestamp to be included")
 	}
+	if !thread.Archived {
+		t.Fatalf("expected archived flag to be preserved: %#v", thread)
+	}
 	if !thread.LastMessageAt.Equal(time.Unix(0, 0).UTC()) {
 		t.Fatalf("last message = %s, want epoch fallback", thread.LastMessageAt)
+	}
+}
+
+func TestNormalizeConversationDropsSpamBlockedAndDeletedFolders(t *testing.T) {
+	for _, status := range []gmproto.ConversationStatus{
+		gmproto.ConversationStatus_SPAM_FOLDER,
+		gmproto.ConversationStatus_BLOCKED_FOLDER,
+		gmproto.ConversationStatus_CROSS_COUNTRY_FOLDER,
+		gmproto.ConversationStatus_DELETED,
+	} {
+		conv := &gmproto.Conversation{ConversationID: "spam-1", Name: "Spam", Status: status}
+		if !isSpamOrDeletedConversation(conv) {
+			t.Fatalf("expected status %s to be treated as spam/deleted", status)
+		}
+		if _, ok := normalizeConversation(conv, false); ok {
+			t.Fatalf("expected status %s conversation to be dropped", status)
+		}
+	}
+}
+
+func TestIsArchivedConversationDetectsArchiveFolderAndStatus(t *testing.T) {
+	active := &gmproto.Conversation{ConversationID: "c1", Status: gmproto.ConversationStatus_ACTIVE}
+	if isArchivedConversation(active, gmproto.ListConversationsRequest_INBOX) {
+		t.Fatal("active inbox conversation should not be archived")
+	}
+	if !isArchivedConversation(active, gmproto.ListConversationsRequest_ARCHIVE) {
+		t.Fatal("conversation listed in ARCHIVE folder should be archived")
+	}
+	for _, status := range []gmproto.ConversationStatus{
+		gmproto.ConversationStatus_ARCHIVED,
+		gmproto.ConversationStatus_KEEP_ARCHIVED,
+	} {
+		conv := &gmproto.Conversation{ConversationID: "c2", Status: status}
+		if !isArchivedConversation(conv, gmproto.ListConversationsRequest_INBOX) {
+			t.Fatalf("conversation with status %s should be archived", status)
+		}
 	}
 }
 
@@ -68,8 +107,8 @@ func TestNormalizeAttachmentOnlyMessage(t *testing.T) {
 		MessageID: "message-2", ConversationID: "thread-2", Timestamp: time.Now().UnixMicro(),
 		MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MimeType: "image/jpeg", MediaName: "photo.jpg"}}}},
 	}
-	got, ok := normalizeMessage(message, &gmproto.Conversation{ConversationID: "thread-2", IsGroupChat: true})
-	if !ok || len(got.Attachments) != 1 || got.Attachments[0].Type != "image" || got.ThreadKind != "group" {
+	got, ok := normalizeMessage(message, &gmproto.Conversation{ConversationID: "thread-2", IsGroupChat: true}, true)
+	if !ok || len(got.Attachments) != 1 || got.Attachments[0].Type != "image" || got.ThreadKind != "group" || !got.ThreadArchived {
 		t.Fatalf("normalizeMessage() = %#v, %v", got, ok)
 	}
 }

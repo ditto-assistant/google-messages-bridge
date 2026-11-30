@@ -49,11 +49,13 @@ type server struct {
 	logger   zerolog.Logger
 	now      func() time.Time
 
-	flowsMu sync.Mutex
-	flows   map[string]*pairFlow
+	flowsMu     sync.Mutex
+	flows       map[string]*pairFlow
+	flowsClosed bool
 
-	sessionsMu sync.Mutex
-	sessions   map[[sha256.Size]byte]*managedSession
+	sessionsMu     sync.Mutex
+	sessions       map[[sha256.Size]byte]*managedSession
+	sessionsClosed bool
 }
 
 func newServer(token string, proto protocol, logger zerolog.Logger) (*server, error) {
@@ -142,6 +144,12 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	flowID := uuid.NewString()
 	flow := &pairFlow{pairing: pair, result: make(chan pairResult, 1), expires: s.now().Add(pairingTTL)}
 	s.flowsMu.Lock()
+	if s.flowsClosed {
+		s.flowsMu.Unlock()
+		pair.Close()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "bridge is shutting down"})
+		return
+	}
 	s.flows[flowID] = flow
 	s.flowsMu.Unlock()
 	go func() {
@@ -286,6 +294,10 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, error) {
 	key := sha256.Sum256([]byte(opaque))
 	s.sessionsMu.Lock()
+	if s.sessionsClosed {
+		s.sessionsMu.Unlock()
+		return nil, errors.New("bridge is shutting down")
+	}
 	if existing := s.sessions[key]; existing != nil {
 		existing.lastUse = s.now()
 		session := existing.session
@@ -299,6 +311,11 @@ func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, 
 		return nil, err
 	}
 	s.sessionsMu.Lock()
+	if s.sessionsClosed {
+		s.sessionsMu.Unlock()
+		opened.Close()
+		return nil, errors.New("bridge is shutting down")
+	}
 	if existing := s.sessions[key]; existing != nil {
 		s.sessionsMu.Unlock()
 		opened.Close()

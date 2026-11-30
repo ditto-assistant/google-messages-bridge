@@ -17,9 +17,33 @@ Google Messages web protocol both require a live, stateful connection.
 
 - `BRIDGE_TOKEN` (required): at least 32 characters; every `/v1/*` request must
   use it as a bearer token.
-- `PORT` (optional): HTTP port, default `8080`.
+- `PORT` (optional): HTTP port, default `8080`. Set `PORT=0` to bind an
+  ephemeral OS-assigned port (the actual bound address and port are logged in
+  the startup JSON `listening` event).
 - `BIND_HOST` (optional): listen address, default all interfaces. Desktop launches use `127.0.0.1` to keep the local bridge off the network.
+- `BRIDGE_EXIT_ON_STDIN_EOF` (optional): when set to `1`/`true`, exit cleanly
+  as soon as stdin closes so a parent process crash leaves no orphan bridge.
+- `BRIDGE_PARENT_PID` (optional): positive parent PID (> 1); when set, poll
+  parent liveness and trigger graceful shutdown if the parent exits.
 - `LOG_LEVEL` (optional): `debug`, `info`, `warn`, or `error`; default `info`.
+
+## Releasing desktop sidecar binaries
+
+`.github/workflows/release.yml` builds reproducible stripped static binaries
+(`CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`) for
+`darwin-arm64`, `darwin-x64`, `linux-x64`, and `win-x64`, generates
+`SHA256SUMS.txt`, and publishes them on GitHub Releases when dispatched
+manually (`workflow_dispatch`, creating a draft release by default) or when a
+`v*` tag is pushed.
+
+macOS Developer ID signing and notarization are gated behind repository
+variable `MACOS_SIGNING_ENABLED=true` (plus optional `APPLE_TEAM_ID` /
+`MACOS_CODESIGN_IDENTITY` overrides) and signing secrets matching `ditto-app`
+(`MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_P8`,
+`APPLE_API_KEY_ID`, `APPLE_API_ISSUER`). When `MACOS_SIGNING_ENABLED` is unset,
+the signing job skips cleanly without failing the release workflow. Published
+(non-draft) releases are immutable and never clobbered on re-runs, and manual
+dispatches are restricted to `refs/heads/main` and bound to `--target "$GITHUB_SHA"`.
 
 `GET /health` is unauthenticated and contains no account data. The three
 authenticated endpoints are `POST /v1/connect`, `POST /v1/sync`, and

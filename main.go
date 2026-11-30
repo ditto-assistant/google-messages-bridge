@@ -1,12 +1,11 @@
 package main
 
 import (
-	"errors"
-	"net"
-	"net/http"
+	"context"
 	"os"
+	"os/signal"
 	"strings"
-	"time"
+	"syscall"
 
 	"github.com/rs/zerolog"
 )
@@ -18,20 +17,21 @@ func main() {
 	if err != nil {
 		logger.Fatal().Err(err).Msg("invalid bridge configuration")
 	}
-	port := strings.TrimSpace(os.Getenv("PORT"))
-	if port == "" {
-		port = "8080"
+	cfg, err := loadListenConfig(defaultGetenv)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("invalid listen configuration")
 	}
-	httpServer := &http.Server{
-		Addr:              net.JoinHostPort(strings.TrimSpace(os.Getenv("BIND_HOST")), port),
-		Handler:           bridge.handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       3 * time.Minute,
-		WriteTimeout:      3 * time.Minute,
-		IdleTimeout:       2 * time.Minute,
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if cfg.exitOnStdinEOF {
+		watchStdinEOF(ctx, os.Stdin, stop)
 	}
-	logger.Info().Str("port", port).Msg("Google Messages bridge listening")
-	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	if cfg.parentPID > 0 {
+		watchParentPID(ctx, cfg.parentPID, parentWatchPollInterval, nil, stop)
+	}
+
+	if err := runServer(ctx, bridge, cfg, logger, nil); err != nil {
 		logger.Fatal().Err(err).Msg("bridge stopped")
 	}
 }

@@ -15,6 +15,9 @@ func isSpamOrDeletedConversation(conversation *gmproto.Conversation) bool {
 	case gmproto.ConversationStatus_DELETED,
 		gmproto.ConversationStatus_SPAM_FOLDER,
 		gmproto.ConversationStatus_BLOCKED_FOLDER,
+		// Google Messages routes suspected cross-country/international spoofing
+		// into CROSS_COUNTRY_FOLDER alongside spam/blocked; filter it out here
+		// and report dropped counts in the catalog sync log for visibility.
 		gmproto.ConversationStatus_CROSS_COUNTRY_FOLDER:
 		return true
 	default:

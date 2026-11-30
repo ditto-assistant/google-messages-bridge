@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,24 +95,22 @@ func (f *fakeGMSyncClient) Disconnect() {}
 
 func TestSyncRechecksMissingCursorConversationAndSkipsSpamOrDeleted(t *testing.T) {
 	now := time.Now().UTC()
-	activeConv := &gmproto.Conversation{
-		ConversationID:       "conv-active",
-		Name:                 "Alex",
-		Status:               gmproto.ConversationStatus_ACTIVE,
-		LastMessageTimestamp: now.UnixMicro(),
-	}
-	spamConv := &gmproto.Conversation{
-		ConversationID:       "conv-moved-to-spam",
-		Name:                 "Spammer",
-		Status:               gmproto.ConversationStatus_SPAM_FOLDER,
-		LastMessageTimestamp: now.UnixMicro(),
-	}
 	client := &fakeGMSyncClient{
 		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
-			gmproto.ListConversationsRequest_INBOX: {activeConv},
+			gmproto.ListConversationsRequest_INBOX: {{
+				ConversationID:       "conv-active",
+				Name:                 "Alex",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}},
 		},
 		byID: map[string]*gmproto.Conversation{
-			"conv-moved-to-spam": spamConv,
+			"conv-moved-to-spam": {
+				ConversationID:       "conv-moved-to-spam",
+				Name:                 "Spammer",
+				Status:               gmproto.ConversationStatus_SPAM_FOLDER,
+				LastMessageTimestamp: now.UnixMicro(),
+			},
 		},
 		messages: map[string][]*gmproto.Message{
 			"conv-active": {{
@@ -122,7 +123,8 @@ func TestSyncRechecksMissingCursorConversationAndSkipsSpamOrDeleted(t *testing.T
 			}},
 		},
 	}
-	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	var logBuf bytes.Buffer
+	sess := &libGMSession{client: client, logger: zerolog.New(&logBuf)}
 	cursor := syncCursor{
 		Version:         cursorVersion,
 		Phase:           cursorPhaseBatch,
@@ -144,6 +146,9 @@ func TestSyncRechecksMissingCursorConversationAndSkipsSpamOrDeleted(t *testing.T
 	if len(msgs) != 1 || msgs[0].ThreadID != "conv-active" {
 		t.Fatalf("messages = %#v, want only conv-active", msgs)
 	}
+	if !strings.Contains(logBuf.String(), `"dropped_spam_conversations":1`) {
+		t.Fatalf("sync log missing late spam drop count: %s", logBuf.String())
+	}
 
 	// If GetConversation fails for a missing cursor conversation, Sync must return an error instead of fetching without status.
 	client.getErr = map[string]error{"conv-moved-to-spam": errors.New("lookup failed")}
@@ -156,24 +161,125 @@ func TestSyncRechecksMissingCursorConversationAndSkipsSpamOrDeleted(t *testing.T
 	}
 }
 
-func TestListConversationsPreservesArchivedStateForPaddedIDs(t *testing.T) {
+func TestSyncMissingCursorRechecksRespectProtocolCallBudget(t *testing.T) {
 	now := time.Now().UTC()
-	archivedPadded := &gmproto.Conversation{
-		ConversationID:       " conv-arch ",
-		Name:                 "Old Thread",
-		Status:               gmproto.ConversationStatus_ACTIVE,
-		LastMessageTimestamp: now.UnixMicro(),
+	byID := make(map[string]*gmproto.Conversation, maxProtocolCallsPerSync+5)
+	ids := make([]string, 0, maxProtocolCallsPerSync+5)
+	for i := 0; i < maxProtocolCallsPerSync+5; i++ {
+		id := fmt.Sprintf("spam-%d", i)
+		ids = append(ids, id)
+		byID[id] = &gmproto.Conversation{
+			ConversationID:       id,
+			Name:                 id,
+			Status:               gmproto.ConversationStatus_SPAM_FOLDER,
+			LastMessageTimestamp: now.UnixMicro(),
+		}
 	}
-	activeOlder := &gmproto.Conversation{
-		ConversationID:       "conv-active",
-		Name:                 "Active Friend",
-		Status:               gmproto.ConversationStatus_ACTIVE,
-		LastMessageTimestamp: now.Add(-time.Hour).UnixMicro(),
+	client := &fakeGMSyncClient{byID: byID}
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	cursor := syncCursor{
+		Version:         cursorVersion,
+		Phase:           cursorPhaseBatch,
+		SinceMicros:     now.Add(-time.Hour).UnixMicro(),
+		HighWaterMicros: now.UnixMicro(),
+		ConversationIDs: ids,
 	}
+
+	_, _, nextCursor, err := sess.Sync(context.Background(), cursor, nil, 50)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if len(client.getCalls) != maxProtocolCallsPerSync {
+		t.Fatalf("GetConversation calls = %d, want capped at %d", len(client.getCalls), maxProtocolCallsPerSync)
+	}
+	if nextCursor.ConversationIndex != maxProtocolCallsPerSync {
+		t.Fatalf("nextCursor.ConversationIndex = %d, want %d", nextCursor.ConversationIndex, maxProtocolCallsPerSync)
+	}
+}
+
+func TestSyncPreservesArchiveFolderStateAcrossCursorFallback(t *testing.T) {
+	now := time.Now().UTC()
+	// First sync lists an ACTIVE-status conversation inside ARCHIVE plus an INBOX thread;
+	// limit=1 stops after the INBOX thread, saving the ARCHIVE thread ID in the cursor.
 	client := &fakeGMSyncClient{
 		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
-			gmproto.ListConversationsRequest_INBOX:   {activeOlder},
-			gmproto.ListConversationsRequest_ARCHIVE: {archivedPadded},
+			gmproto.ListConversationsRequest_INBOX: {{
+				ConversationID:       "conv-inbox",
+				Name:                 "Inbox Friend",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}},
+			gmproto.ListConversationsRequest_ARCHIVE: {{
+				ConversationID:       "conv-archive-folder",
+				Name:                 "Archived Vendor",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}},
+		},
+		messages: map[string][]*gmproto.Message{
+			"conv-inbox": {{
+				MessageID:      "m-inbox",
+				ConversationID: "conv-inbox",
+				Timestamp:      now.UnixMicro(),
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Hi"}},
+				}},
+			}},
+			"conv-archive-folder": {{
+				MessageID:      "m-arch",
+				ConversationID: "conv-archive-folder",
+				Timestamp:      now.UnixMicro(),
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Old receipt"}},
+				}},
+			}},
+		},
+	}
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	since := now.Add(-time.Hour)
+	_, _, savedCursor, err := sess.Sync(context.Background(), syncCursor{}, &since, 1)
+	if err != nil {
+		t.Fatalf("first Sync failed: %v", err)
+	}
+	if !savedCursor.isArchived("conv-archive-folder") {
+		t.Fatalf("savedCursor.ArchivedIDs = %v, want conv-archive-folder", savedCursor.ArchivedIDs)
+	}
+
+	// On the next sync, conv-archive-folder drops out of ListConversations and is fetched via GetConversation with ACTIVE status.
+	client.byFolder = nil
+	client.byID = map[string]*gmproto.Conversation{
+		"conv-archive-folder": {
+			ConversationID:       "conv-archive-folder",
+			Name:                 "Archived Vendor",
+			Status:               gmproto.ConversationStatus_ACTIVE,
+			LastMessageTimestamp: now.UnixMicro(),
+		},
+	}
+	msgs, _, _, err := sess.Sync(context.Background(), savedCursor, nil, 10)
+	if err != nil {
+		t.Fatalf("second Sync failed: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].ThreadID != "conv-archive-folder" || !msgs[0].ThreadArchived {
+		t.Fatalf("second Sync msgs = %+v, want ThreadArchived=true preserved via cursor", msgs)
+	}
+}
+
+func TestListConversationsPreservesArchivedStateForPaddedIDs(t *testing.T) {
+	now := time.Now().UTC()
+	client := &fakeGMSyncClient{
+		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				ConversationID:       "conv-active",
+				Name:                 "Active Friend",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.Add(-time.Hour).UnixMicro(),
+			}},
+			gmproto.ListConversationsRequest_ARCHIVE: {{
+				ConversationID:       " conv-arch ",
+				Name:                 "Old Thread",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}},
 		},
 		messages: map[string][]*gmproto.Message{
 			" conv-arch ": {{

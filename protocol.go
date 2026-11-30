@@ -343,25 +343,24 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			sinceMicros = since.UTC().UnixMicro()
 		}
 		ids := make([]string, 0, len(conversations))
+		var archivedIDs []string
 		for _, conversation := range conversations {
 			if cursor.Phase == cursorPhaseLive && conversation.GetLastMessageTimestamp() < sinceMicros {
 				continue
 			}
-			ids = append(ids, conversation.GetConversationID())
+			cid := conversation.GetConversationID()
+			ids = append(ids, cid)
+			if archivedByID[cid] {
+				archivedIDs = append(archivedIDs, cid)
+			}
 		}
 		cursor = syncCursor{
 			Version: cursorVersion, Phase: cursorPhaseBatch, SinceMicros: sinceMicros,
-			HighWaterMicros: nowMicros, ConversationIDs: ids,
+			HighWaterMicros: nowMicros, ConversationIDs: ids, ArchivedIDs: archivedIDs,
 		}
 	}
-	s.logger.Info().
-		Int("listed_conversations", len(conversations)).
-		Int("archived_conversations", archivedCount).
-		Int("dropped_spam_conversations", droppedSpam).
-		Int("catalog_threads", len(threads)).
-		Int("cursor_conversations", len(cursor.ConversationIDs)).
-		Str("cursor_phase", cursor.Phase).
-		Msg("prepared Google Messages sync catalog")
+	cursorPhase := cursor.Phase
+	cursorConversations := len(cursor.ConversationIDs)
 
 	messages := make([]rawMessage, 0, limit)
 	seen := make(map[string]struct{}, limit)
@@ -372,12 +371,14 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		archived := archivedByID[conversationID]
 		if conversation == nil {
 			conversation, err = s.client.GetConversation(ctx, conversationID)
+			protocolCalls++
 			if err != nil {
 				return nil, threads, cursor, fmt.Errorf("get conversation %s: %w", conversationID, err)
 			}
-			archived = isArchivedConversation(conversation, gmproto.ListConversationsRequest_UNKNOWN)
+			archived = isArchivedConversation(conversation, gmproto.ListConversationsRequest_UNKNOWN) || cursor.isArchived(conversationID)
 		}
 		if isSpamOrDeletedConversation(conversation) {
+			droppedSpam++
 			cursor.ConversationIndex++
 			cursor.MessageCursor = ""
 			continue
@@ -426,6 +427,14 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		cursor.ConversationIndex++
 		cursor.MessageCursor = ""
 	}
+	s.logger.Info().
+		Int("listed_conversations", len(conversations)).
+		Int("archived_conversations", archivedCount).
+		Int("dropped_spam_conversations", droppedSpam).
+		Int("catalog_threads", len(threads)).
+		Int("cursor_conversations", cursorConversations).
+		Str("cursor_phase", cursorPhase).
+		Msg("prepared Google Messages sync catalog")
 
 	sort.Slice(messages, func(i, j int) bool {
 		if messages[i].Timestamp.Equal(messages[j].Timestamp) {

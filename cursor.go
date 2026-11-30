@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -23,8 +24,13 @@ type syncCursor struct {
 	HighWaterMicros   int64    `json:"highWaterMicros,omitempty"`
 	AfterMicros       int64    `json:"afterMicros,omitempty"`
 	ConversationIDs   []string `json:"conversationIds,omitempty"`
+	ArchivedIDs       []string `json:"archivedIds,omitempty"`
 	ConversationIndex int      `json:"conversationIndex,omitempty"`
 	MessageCursor     string   `json:"messageCursor,omitempty"`
+}
+
+func (c syncCursor) isArchived(conversationID string) bool {
+	return slices.Contains(c.ArchivedIDs, conversationID)
 }
 
 func decodeCursor(value string) (syncCursor, error) {
@@ -48,7 +54,7 @@ func decodeCursor(value string) (syncCursor, error) {
 	if cursor.Phase != cursorPhaseBatch && cursor.Phase != cursorPhaseLive {
 		return syncCursor{}, errors.New("cursor phase is invalid")
 	}
-	if len(cursor.ConversationIDs) > maxCursorConversationIDs || cursor.ConversationIndex < 0 || cursor.ConversationIndex > len(cursor.ConversationIDs) {
+	if len(cursor.ConversationIDs) > maxCursorConversationIDs || len(cursor.ArchivedIDs) > maxCursorConversationIDs || cursor.ConversationIndex < 0 || cursor.ConversationIndex > len(cursor.ConversationIDs) {
 		return syncCursor{}, errors.New("cursor position is invalid")
 	}
 	return cursor, nil

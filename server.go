@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 const (
@@ -138,7 +139,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	pair, err := s.protocol.StartPairing(pairCtx, method, cookies)
 	if err != nil {
 		s.logger.Warn().Err(err).Msg("failed to start Google Messages pairing")
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "could not start pairing; check Google Messages on the Android phone and try again"})
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": startPairingErrorMessage(err)})
 		return
 	}
 	flowID := uuid.NewString()
@@ -178,7 +179,7 @@ func (s *server) pollPairing(w http.ResponseWriter, flowID string) {
 		flow.pairing.Close()
 		if result.err != nil || result.session == "" {
 			s.logger.Warn().Err(result.err).Msg("Google Messages pairing did not complete")
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": "pairing was rejected or expired; start again"})
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": completePairingErrorMessage(result.err)})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -383,6 +384,30 @@ func parseCookies(value string) (map[string]string, error) {
 func stringCredential(values credentials, key string) string {
 	value, _ := values[key].(string)
 	return strings.TrimSpace(value)
+}
+
+func startPairingErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, libgm.ErrNoDevicesFound):
+		return "no Android phone running Google Messages was found on this Google account"
+	case errors.Is(err, libgm.ErrPhoneInactive):
+		return "the Android phone has not been online recently; open Google Messages on your phone and try again"
+	default:
+		return "could not start pairing; check Google Messages on the Android phone and try again"
+	}
+}
+
+func completePairingErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, libgm.ErrIncorrectEmoji):
+		return "the emoji selected on the Android phone did not match; start again"
+	case errors.Is(err, libgm.ErrPairingCancelled):
+		return "pairing was cancelled on the Android phone; start again"
+	case errors.Is(err, libgm.ErrPairingTimeout):
+		return "pairing timed out waiting for confirmation on the Android phone; start again"
+	default:
+		return "pairing was rejected or expired; start again"
+	}
 }
 
 func writeClientError(w http.ResponseWriter, status int, err error) {

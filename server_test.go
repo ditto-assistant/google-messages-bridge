@@ -4,18 +4,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 )
 
 const testToken = "0123456789abcdef0123456789abcdef"
 
 type fakeProtocol struct {
 	pair        pairing
+	startErr    error
 	session     bridgeSession
 	lastMethod  pairingMethod
 	lastCookies map[string]string
@@ -24,6 +29,9 @@ type fakeProtocol struct {
 func (p *fakeProtocol) StartPairing(_ context.Context, method pairingMethod, cookies map[string]string) (pairing, error) {
 	p.lastMethod = method
 	p.lastCookies = cloneCookies(cookies)
+	if p.startErr != nil {
+		return nil, p.startErr
+	}
 	return p.pair, nil
 }
 
@@ -33,6 +41,7 @@ func (p *fakeProtocol) OpenSession(context.Context, string) (bridgeSession, erro
 
 type fakePairing struct {
 	challenge pairingChallenge
+	waitErr   error
 }
 
 func (p *fakePairing) Challenge() pairingChallenge {
@@ -41,7 +50,10 @@ func (p *fakePairing) Challenge() pairingChallenge {
 	}
 	return p.challenge
 }
-func (*fakePairing) Wait(context.Context) (string, string, error) {
+func (p *fakePairing) Wait(context.Context) (string, string, error) {
+	if p.waitErr != nil {
+		return "", "", p.waitErr
+	}
 	return "paired-session", "Pixel", nil
 }
 func (*fakePairing) Close() {}
@@ -144,6 +156,88 @@ func TestConnectRejectsUnknownPairingMethod(t *testing.T) {
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, body = %s", response.Code, response.Body.String())
 	}
+}
+
+func TestConnectSurfacesSpecificPairingErrors(t *testing.T) {
+	t.Run("start errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want string
+		}{
+			{"no devices", fmt.Errorf("wrap: %w", libgm.ErrNoDevicesFound), "no Android phone running Google Messages"},
+			{"phone inactive", fmt.Errorf("wrap: %w", libgm.ErrPhoneInactive), "has not been online recently"},
+			{"generic", errors.New("boom"), "could not start pairing"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv, err := newServer(testToken, &fakeProtocol{startErr: tc.err}, zerolog.Nop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp := callJSON(t, srv, "/v1/connect", map[string]any{
+					"credentials": map[string]string{"cookies": `{"SAPISID":"secret"}`},
+				})
+				if resp.Code != http.StatusBadGateway || !strings.Contains(resp.Body.String(), tc.want) {
+					t.Fatalf("status = %d, body = %s, want substring %q", resp.Code, resp.Body.String(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("poll completion errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want string
+		}{
+			{"wrong emoji", libgm.ErrIncorrectEmoji, "emoji selected on the Android phone did not match"},
+			{"cancelled", fmt.Errorf("%w (denied)", libgm.ErrPairingCancelled), "cancelled on the Android phone"},
+			{"timeout", fmt.Errorf("%w (code: 3/18)", libgm.ErrPairingTimeout), "timed out waiting for confirmation"},
+			{"generic", errors.New("unknown"), "pairing was rejected or expired"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				proto := &fakeProtocol{
+					pair: &fakePairing{
+						challenge: pairingChallenge{Kind: "emoji", Prompt: "🐢"},
+						waitErr:   tc.err,
+					},
+				}
+				srv, err := newServer(testToken, proto, zerolog.Nop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				initial := callJSON(t, srv, "/v1/connect", map[string]any{
+					"credentials": map[string]string{"cookies": `{"SAPISID":"secret"}`},
+				})
+				if initial.Code != http.StatusOK {
+					t.Fatalf("initial status = %d, body = %s", initial.Code, initial.Body.String())
+				}
+				var challenge struct {
+					Challenge struct {
+						State map[string]string `json:"state"`
+					} `json:"challenge"`
+				}
+				if err := json.Unmarshal(initial.Body.Bytes(), &challenge); err != nil {
+					t.Fatal(err)
+				}
+				var polled *httptest.ResponseRecorder
+				for range 20 {
+					polled = callJSON(t, srv, "/v1/connect", map[string]any{
+						"credentials": map[string]string{"poll": "1", "flowID": challenge.Challenge.State["flowID"]},
+					})
+					if polled.Code != http.StatusOK {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				if polled == nil || polled.Code != http.StatusBadGateway || !strings.Contains(polled.Body.String(), tc.want) {
+					t.Fatalf("polled = %v (%s), want 502 containing %q", polled.Code, polled.Body.String(), tc.want)
+				}
+			})
+		}
+	})
 }
 
 func testServer(t *testing.T) *server {

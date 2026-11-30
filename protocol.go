@@ -16,8 +16,19 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	gmutil "go.mau.fi/mautrix-gmessages/pkg/libgm/util"
+	"go.mau.fi/util/exhttp"
 	"google.golang.org/protobuf/proto"
 )
+
+const pairedDeviceName = "Ditto"
+
+func init() {
+	// Identify the bridge as "Ditto" in Google Messages' Paired devices list
+	// instead of libgm's default "libgm", while keeping DeviceType_TABLET so
+	// pairing does not displace the user's browser session.
+	gmutil.BrowserDetailsMessage.OS = pairedDeviceName
+}
 
 const (
 	defaultHistoryWindow    = 30 * 24 * time.Hour
@@ -37,17 +48,19 @@ func newLibGMProtocol(logger zerolog.Logger) *libGMProtocol {
 }
 
 type libGMPairing struct {
-	client  *libgm.Client
-	auth    *libgm.AuthData
-	session *libgm.PairingSession
-	emoji   string
-	once    sync.Once
+	client   *libgm.Client
+	auth     *libgm.AuthData
+	session  *libgm.PairingSession
+	emoji    string
+	bgCancel context.CancelFunc
+	once     sync.Once
 }
 
 type libGMQRPairing struct {
 	client      *libgm.Client
 	auth        *libgm.AuthData
 	pairSuccess chan *gmproto.PairedData
+	bgCancel    context.CancelFunc
 	qrMu        sync.RWMutex
 	qr          string
 	once        sync.Once
@@ -67,22 +80,26 @@ func (p *libGMProtocol) StartPairing(ctx context.Context, method pairingMethod, 
 func (p *libGMProtocol) startGooglePairing(ctx context.Context, cookies map[string]string) (pairing, error) {
 	auth := libgm.NewAuthData()
 	auth.SetCookies(cloneCookies(cookies))
-	client := libgm.NewClient(auth, nil, p.logger)
+	client := libgm.NewClient(auth, nil, p.logger, exhttp.SensibleClientSettings)
 	if err := client.FetchConfig(ctx); err != nil {
 		client.Disconnect()
 		return nil, fmt.Errorf("fetch Messages configuration: %w", err)
 	}
-	emoji, session, err := client.StartGaiaPairing(ctx)
+	// Long-polling during emoji confirmation must outlive the initial /v1/connect
+	// request context, which is cancelled as soon as the emoji challenge is returned.
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), pairingTTL)
+	emoji, session, err := client.StartGaiaPairing(ctx, bgCtx)
 	if err != nil {
 		client.Disconnect()
+		bgCancel()
 		return nil, fmt.Errorf("start Google-account pairing: %w", err)
 	}
-	return &libGMPairing{client: client, auth: auth, session: session, emoji: emoji}, nil
+	return &libGMPairing{client: client, auth: auth, session: session, emoji: emoji, bgCancel: bgCancel}, nil
 }
 
 func (p *libGMProtocol) startQRPairing(ctx context.Context) (pairing, error) {
 	auth := libgm.NewAuthData()
-	client := libgm.NewClient(auth, nil, p.logger)
+	client := libgm.NewClient(auth, nil, p.logger, exhttp.SensibleClientSettings)
 	pairSuccess := make(chan *gmproto.PairedData, 1)
 	callback := func(data *gmproto.PairedData) {
 		select {
@@ -95,13 +112,15 @@ func (p *libGMProtocol) startQRPairing(ctx context.Context) (pairing, error) {
 		client.Disconnect()
 		return nil, fmt.Errorf("fetch Messages configuration: %w", err)
 	}
-	qr, err := client.StartLogin()
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), pairingTTL)
+	qr, err := client.StartLogin(bgCtx)
 	if err != nil {
 		client.Disconnect()
+		bgCancel()
 		return nil, fmt.Errorf("start QR pairing: %w", err)
 	}
 	return &libGMQRPairing{
-		client: client, auth: auth, pairSuccess: pairSuccess, qr: qr,
+		client: client, auth: auth, pairSuccess: pairSuccess, bgCancel: bgCancel, qr: qr,
 	}, nil
 }
 
@@ -186,15 +205,26 @@ func serializeAuthData(auth *libgm.AuthData, displayName string) (string, string
 }
 
 func (p *libGMPairing) Close() {
-	p.once.Do(func() { p.client.Disconnect() })
+	p.once.Do(func() {
+		p.client.Disconnect()
+		if p.bgCancel != nil {
+			p.bgCancel()
+		}
+	})
 }
 
 func (p *libGMQRPairing) Close() {
-	p.once.Do(func() { p.client.Disconnect() })
+	p.once.Do(func() {
+		p.client.Disconnect()
+		if p.bgCancel != nil {
+			p.bgCancel()
+		}
+	})
 }
 
 type libGMSession struct {
 	client *libgm.Client
+	cancel context.CancelFunc
 	logger zerolog.Logger
 	mu     sync.Mutex
 	once   sync.Once
@@ -202,17 +232,17 @@ type libGMSession struct {
 
 type gmSessionClient interface {
 	SetEventHandler(libgm.EventHandler)
-	Connect() error
+	Connect(context.Context) error
 }
 
-func connectAndWaitForSession(ctx context.Context, client gmSessionClient, timeout time.Duration) error {
+func connectAndWaitForSession(waitCtx, sessionCtx context.Context, client gmSessionClient, timeout time.Duration) error {
 	ready := make(chan struct{})
 	fatal := make(chan error, 1)
 	var readyOnce sync.Once
 	client.SetEventHandler(func(event any) {
 		switch value := event.(type) {
 		case *events.ClientReady, *events.ListenRecovered:
-			// libgm v0.2608.0 declares ClientReady but does not emit it. Its
+			// libgm v0.2611.0 declares ClientReady but does not emit it. Its
 			// first successful long poll emits ListenRecovered, including when
 			// there was no preceding transport error.
 			readyOnce.Do(func() { close(ready) })
@@ -223,7 +253,7 @@ func connectAndWaitForSession(ctx context.Context, client gmSessionClient, timeo
 			}
 		}
 	})
-	if err := client.Connect(); err != nil {
+	if err := client.Connect(sessionCtx); err != nil {
 		return fmt.Errorf("connect session: %w", err)
 	}
 	wait := time.NewTimer(timeout)
@@ -233,8 +263,8 @@ func connectAndWaitForSession(ctx context.Context, client gmSessionClient, timeo
 		return nil
 	case err := <-fatal:
 		return fmt.Errorf("session listener failed: %w", err)
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-waitCtx.Done():
+		return waitCtx.Err()
 	case <-wait.C:
 		return errors.New("timed out waiting for the Android phone")
 	}
@@ -256,16 +286,25 @@ func (p *libGMProtocol) OpenSession(ctx context.Context, opaque string) (bridgeS
 		return nil, errors.New("session is incomplete")
 	}
 
-	client := libgm.NewClient(auth, nil, p.logger)
-	if err := connectAndWaitForSession(ctx, client, 30*time.Second); err != nil {
+	client := libgm.NewClient(auth, nil, p.logger, exhttp.SensibleClientSettings)
+	// Pooled sessions outlive the HTTP request that opened them; tie the
+	// long-polling loop to a session-scoped context cancelled in Close().
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	if err := connectAndWaitForSession(ctx, sessionCtx, client, 30*time.Second); err != nil {
 		client.Disconnect()
+		sessionCancel()
 		return nil, err
 	}
-	return &libGMSession{client: client, logger: p.logger}, nil
+	return &libGMSession{client: client, cancel: sessionCancel, logger: p.logger}, nil
 }
 
 func (s *libGMSession) Close() {
-	s.once.Do(func() { s.client.Disconnect() })
+	s.once.Do(func() {
+		s.client.Disconnect()
+		if s.cancel != nil {
+			s.cancel()
+		}
+	})
 }
 
 func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.Time, limit int) ([]rawMessage, []conversationThread, syncCursor, error) {
@@ -382,7 +421,10 @@ func (s *libGMSession) listConversations(ctx context.Context) ([]*gmproto.Conver
 	}
 	byID := make(map[string]*gmproto.Conversation)
 	for _, folder := range folders {
-		response, err := s.client.ListConversations(ctx, conversationPageSize, folder)
+		response, err := s.client.ListConversations(ctx, &gmproto.ListConversationsRequest{
+			Count:  conversationPageSize,
+			Folder: folder,
+		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("list %s conversations: %w", folder.String(), err)
 		}

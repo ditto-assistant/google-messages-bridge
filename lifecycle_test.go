@@ -289,3 +289,101 @@ func TestRunServerForcedShutdownExitsCleanlyAfterGraceTimeout(t *testing.T) {
 	}
 	<-reqDone
 }
+
+type gatedProtocol struct {
+	pairStarted    chan struct{}
+	pairRelease    chan struct{}
+	pair           *trackedPairing
+	sessionStarted chan struct{}
+	sessionRelease chan struct{}
+	session        *trackedSession
+}
+
+func (p *gatedProtocol) StartPairing(_ context.Context, _ pairingMethod, _ map[string]string) (pairing, error) {
+	close(p.pairStarted)
+	<-p.pairRelease
+	return p.pair, nil
+}
+
+func (p *gatedProtocol) OpenSession(_ context.Context, _ string) (bridgeSession, error) {
+	close(p.sessionStarted)
+	<-p.sessionRelease
+	return p.session, nil
+}
+
+func TestClosePreventsLatePairingAndSessionInsertion(t *testing.T) {
+	proto := &gatedProtocol{
+		pairStarted:    make(chan struct{}),
+		pairRelease:    make(chan struct{}),
+		pair:           &trackedPairing{},
+		sessionStarted: make(chan struct{}),
+		sessionRelease: make(chan struct{}),
+		session:        &trackedSession{},
+	}
+	bridge, err := newServer(testToken, proto, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	connectDone := make(chan struct{})
+	go func() {
+		defer close(connectDone)
+		req, _ := http.NewRequest(http.MethodPost, "/v1/connect", bytes.NewBufferString(`{"credentials":{"start":"1"}}`))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		bridge.handler().ServeHTTP(newDummyResponseWriter(), req)
+	}()
+
+	sessionDone := make(chan error, 1)
+	go func() {
+		_, openErr := bridge.getSession(context.Background(), "paired-session")
+		sessionDone <- openErr
+	}()
+
+	<-proto.pairStarted
+	<-proto.sessionStarted
+
+	// Sweep and mark server closed BEFORE StartPairing and OpenSession return.
+	bridge.Close()
+
+	close(proto.pairRelease)
+	close(proto.sessionRelease)
+
+	<-connectDone
+	if openErr := <-sessionDone; openErr == nil {
+		t.Fatal("expected getSession to reject after server.Close()")
+	}
+
+	if proto.pair.closed.Load() != 1 {
+		t.Fatalf("expected late pairing to be closed once, got %d", proto.pair.closed.Load())
+	}
+	if proto.session.closed.Load() != 1 {
+		t.Fatalf("expected late session to be closed once, got %d", proto.session.closed.Load())
+	}
+
+	bridge.flowsMu.Lock()
+	flowCount := len(bridge.flows)
+	bridge.flowsMu.Unlock()
+	if flowCount != 0 {
+		t.Fatalf("expected no retained flows after Close(), got %d", flowCount)
+	}
+
+	bridge.sessionsMu.Lock()
+	sessionCount := len(bridge.sessions)
+	bridge.sessionsMu.Unlock()
+	if sessionCount != 0 {
+		t.Fatalf("expected no retained sessions after Close(), got %d", sessionCount)
+	}
+}
+
+type dummyResponseWriter struct {
+	header http.Header
+	code   int
+}
+
+func newDummyResponseWriter() *dummyResponseWriter {
+	return &dummyResponseWriter{header: make(http.Header)}
+}
+
+func (d *dummyResponseWriter) Header() http.Header         { return d.header }
+func (d *dummyResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (d *dummyResponseWriter) WriteHeader(code int)        { d.code = code }

@@ -7,6 +7,7 @@ import (
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
+	gmutil "go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
 
 type fakeGMSessionClient struct {
@@ -40,5 +41,11 @@ func TestConnectAndWaitForSessionAcceptsFirstLongPoll(t *testing.T) {
 	cancelWait()
 	if err := client.connectCtx.Err(); err != nil {
 		t.Fatalf("cancelling request waitCtx cancelled session context: %v", err)
+	}
+}
+
+func TestPairedDeviceNameIsDitto(t *testing.T) {
+	if got := gmutil.BrowserDetailsMessage.GetOS(); got != "Ditto" {
+		t.Fatalf("BrowserDetailsMessage.OS = %q, want %q", got, "Ditto")
 	}
 }

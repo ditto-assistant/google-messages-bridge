@@ -16,9 +16,19 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	gmutil "go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 	"go.mau.fi/util/exhttp"
 	"google.golang.org/protobuf/proto"
 )
+
+const pairedDeviceName = "Ditto"
+
+func init() {
+	// Identify the bridge as "Ditto" in Google Messages' Paired devices list
+	// instead of libgm's default "libgm", while keeping DeviceType_TABLET so
+	// pairing does not displace the user's browser session.
+	gmutil.BrowserDetailsMessage.OS = pairedDeviceName
+}
 
 const (
 	defaultHistoryWindow    = 30 * 24 * time.Hour

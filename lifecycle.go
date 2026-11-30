@@ -17,9 +17,10 @@ import (
 
 const (
 	defaultListenPort       = "8080"
-	shutdownGraceTimeout    = 5 * time.Second
 	parentWatchPollInterval = 2 * time.Second
 )
+
+var shutdownGraceTimeout = 5 * time.Second
 
 type listenConfig struct {
 	bindHost       string
@@ -116,8 +117,9 @@ func watchStdinEOF(ctx context.Context, r io.Reader, cancel context.CancelFunc) 
 	}()
 }
 
-// watchParentPID polls parent process liveness and cancels ctx if the parent
-// exits or reparents away.
+// watchParentPID monitors parent process liveness and cancels ctx if the parent
+// exits or reparents away. When alive is nil, it uses the OS-native handle/ppid
+// monitor opened once at startup (preventing PID-reuse races on Windows).
 func watchParentPID(
 	ctx context.Context,
 	expectedPPID int,
@@ -131,10 +133,20 @@ func watchParentPID(
 	if interval <= 0 {
 		interval = parentWatchPollInterval
 	}
-	if alive == nil {
-		alive = isParentAlive
+	var check func() bool
+	closeCheck := func() {}
+	if alive != nil {
+		check = func() bool { return alive(expectedPPID) }
+	} else {
+		check, closeCheck = openParentLivenessCheck(expectedPPID)
+	}
+	if !check() {
+		closeCheck()
+		cancel()
+		return
 	}
 	go func() {
+		defer closeCheck()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -142,7 +154,7 @@ func watchParentPID(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if !alive(expectedPPID) {
+				if !check() {
 					cancel()
 					return
 				}
@@ -204,12 +216,15 @@ func runServer(
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
 		defer cancel()
-		shutdownErr := httpServer.Shutdown(shutdownCtx)
+		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
+			logger.Warn().Err(shutdownErr).Msg("HTTP server shutdown grace period elapsed; forcing close")
+			_ = httpServer.Close()
+		}
 		bridge.Close()
 		if err := <-serveErr; err != nil {
 			return err
 		}
-		return shutdownErr
+		return nil
 	}
 }
 

@@ -28,7 +28,7 @@ func main() {
 		watchStdinEOF(ctx, os.Stdin, stop)
 	}
 	if cfg.parentPID > 0 {
-		watchParentPID(ctx, cfg.parentPID, parentWatchPollInterval, isParentAlive, stop)
+		watchParentPID(ctx, cfg.parentPID, parentWatchPollInterval, nil, stop)
 	}
 
 	if err := runServer(ctx, bridge, cfg, logger, nil); err != nil {

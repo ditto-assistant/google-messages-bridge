@@ -37,11 +37,13 @@ manually (`workflow_dispatch`, creating a draft release by default) or when a
 `v*` tag is pushed.
 
 macOS Developer ID signing and notarization are gated behind repository
-variables (`MACOS_SIGNING_ENABLED=true`, `APPLE_TEAM_ID`, and
-`MACOS_CODESIGN_IDENTITY`) plus signing secrets (`CSC_LINK`,
-`CSC_KEY_PASSWORD`, `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER`).
-When those variables are unset, the signing job skips cleanly without failing
-the release workflow.
+variable `MACOS_SIGNING_ENABLED=true` (plus optional `APPLE_TEAM_ID` /
+`MACOS_CODESIGN_IDENTITY` overrides) and signing secrets matching `ditto-app`
+(`MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_P8`,
+`APPLE_API_KEY_ID`, `APPLE_API_ISSUER`). When `MACOS_SIGNING_ENABLED` is unset,
+the signing job skips cleanly without failing the release workflow. Published
+(non-draft) releases are immutable and never clobbered on re-runs, and manual
+dispatches are restricted to `refs/heads/main` and bound to `--target "$GITHUB_SHA"`.
 
 `GET /health` is unauthenticated and contains no account data. The three
 authenticated endpoints are `POST /v1/connect`, `POST /v1/sync`, and

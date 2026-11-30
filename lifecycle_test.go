@@ -196,3 +196,96 @@ func TestWatchParentPIDCancelsWhenParentExits(t *testing.T) {
 		t.Fatal("expected context to cancel once parent exited")
 	}
 }
+
+type blockingSyncSession struct {
+	fakeSession
+	started chan struct{}
+	release chan struct{}
+	closed  atomic.Int32
+}
+
+func (s *blockingSyncSession) Sync(ctx context.Context, _ syncCursor, _ *time.Time, _ int) ([]rawMessage, []conversationThread, syncCursor, error) {
+	close(s.started)
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+	}
+	return nil, nil, syncCursor{}, nil
+}
+
+func (s *blockingSyncSession) Close() {
+	s.closed.Add(1)
+}
+
+func TestRunServerForcedShutdownExitsCleanlyAfterGraceTimeout(t *testing.T) {
+	prevGrace := shutdownGraceTimeout
+	shutdownGraceTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { shutdownGraceTimeout = prevGrace })
+
+	sess := &blockingSyncSession{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(sess.release)
+
+	bridge, err := newServer(testToken, &fakeProtocol{pair: &trackedPairing{}, session: sess}, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	addrCh := make(chan net.Addr, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runServer(ctx, bridge, listenConfig{bindHost: "127.0.0.1", port: "0"}, zerolog.Nop(), func(addr net.Addr) {
+			addrCh <- addr
+		})
+	}()
+
+	var addr net.Addr
+	select {
+	case addr = <-addrCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server to listen")
+	}
+
+	// Start a /v1/sync request that blocks past shutdownGraceTimeout.
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		raw, _ := json.Marshal(map[string]any{
+			"credentials": map[string]string{"session": "paired-session"},
+			"limit":       5,
+		})
+		req, _ := http.NewRequest(http.MethodPost, "http://"+addr.String()+"/v1/sync", bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-sess.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for /v1/sync handler to start")
+	}
+
+	// Trigger shutdown while /v1/sync is still blocked past the 50ms grace period.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected clean nil exit after forced shutdown timeout, got: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forced shutdown")
+	}
+
+	if sess.closed.Load() < 1 {
+		t.Fatalf("expected active session to be closed on forced shutdown, got %d", sess.closed.Load())
+	}
+	<-reqDone
+}

@@ -8,6 +8,12 @@ import (
 	"syscall"
 )
 
+func openParentLivenessCheck(expectedPPID int) (func() bool, func()) {
+	return func() bool {
+		return isParentAlive(expectedPPID)
+	}, func() {}
+}
+
 func isParentAlive(expectedPPID int) bool {
 	if expectedPPID <= 1 {
 		return false

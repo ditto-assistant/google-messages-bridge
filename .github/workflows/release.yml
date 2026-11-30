@@ -44,6 +44,17 @@ jobs:
             goarch: amd64
             asset: google-messages-bridge-win-x64.exe
     steps:
+      - name: Enforce release ref policy on manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "error: manual release dispatch must run from refs/heads/main (got '${GITHUB_REF}')" >&2
+            exit 1
+          fi
+          if ! [[ "${{ github.event.inputs.tag }}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "error: tag must match vX.Y.Z (got '${{ github.event.inputs.tag }}')" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
@@ -76,8 +87,8 @@ jobs:
           if-no-files-found: error
 
   # Gated macOS Developer ID signing & notarization (per gate-infra-activation).
-  # Remains inactive until repository variables MACOS_SIGNING_ENABLED=true,
-  # APPLE_TEAM_ID, and MACOS_CODESIGN_IDENTITY plus signing secrets are set.
+  # Remains inactive until repository variable MACOS_SIGNING_ENABLED=true plus
+  # signing secrets (matching ditto-app's desktop-release.yml names) are set.
   sign-macos:
     name: Sign and notarize macOS binaries (gated)
     needs: build
@@ -89,11 +100,9 @@ jobs:
         name: Check macOS signing activation gate
         env:
           MACOS_SIGNING_ENABLED: ${{ vars.MACOS_SIGNING_ENABLED }}
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          MACOS_CODESIGN_IDENTITY: ${{ vars.MACOS_CODESIGN_IDENTITY }}
         run: |
           enabled="false"
-          if [ "$MACOS_SIGNING_ENABLED" = "true" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$MACOS_CODESIGN_IDENTITY" ]; then
+          if [ "$MACOS_SIGNING_ENABLED" = "true" ]; then
             enabled="true"
           fi
           echo "enabled=${enabled}" >> "$GITHUB_OUTPUT"
@@ -110,17 +119,17 @@ jobs:
       - name: Import Developer ID certificate and sign + notarize
         if: steps.gate.outputs.enabled == 'true'
         env:
-          CSC_LINK: ${{ secrets.CSC_LINK }}
-          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK || secrets.CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD || secrets.CSC_KEY_PASSWORD }}
           MACOS_CODESIGN_IDENTITY: ${{ vars.MACOS_CODESIGN_IDENTITY }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 || secrets.APPLE_API_KEY }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
-          if [ -z "$CSC_LINK" ] || [ -z "$CSC_KEY_PASSWORD" ] || [ -z "$APPLE_API_KEY" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then
-            echo "error: MACOS_SIGNING_ENABLED=true requires CSC_LINK, CSC_KEY_PASSWORD, APPLE_API_KEY, APPLE_API_KEY_ID, and APPLE_API_ISSUER secrets" >&2
+          if [ -z "$MAC_CSC_LINK" ] || [ -z "$MAC_CSC_KEY_PASSWORD" ] || [ -z "$APPLE_API_KEY_P8" ] || [ -z "$APPLE_API_KEY_ID" ] || [ -z "$APPLE_API_ISSUER" ]; then
+            echo "error: MACOS_SIGNING_ENABLED=true requires MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD, APPLE_API_KEY_P8, APPLE_API_KEY_ID, and APPLE_API_ISSUER secrets" >&2
             exit 1
           fi
           KEYCHAIN_PATH="$RUNNER_TEMP/ditto-signing.keychain-db"
@@ -133,18 +142,37 @@ jobs:
           }
           trap cleanup EXIT
 
-          echo "$CSC_LINK" | base64 --decode > "$CERT_PATH"
-          echo "$APPLE_API_KEY" | base64 --decode > "$API_KEY_PATH"
+          printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$CERT_PATH"
+          if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s' "$APPLE_API_KEY_P8" > "$API_KEY_PATH"
+          else
+            printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$API_KEY_PATH"
+          fi
+          chmod 600 "$CERT_PATH" "$API_KEY_PATH"
+
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          security import "$CERT_PATH" -P "$CSC_KEY_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security list-keychain -d user -s "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -k "$KEYCHAIN_PATH" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          IDENTITY="$MACOS_CODESIGN_IDENTITY"
+          if [ -z "$IDENTITY" ]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "error: no Developer ID Application identity found in imported certificate" >&2
+            exit 1
+          fi
+          if [ -n "$APPLE_TEAM_ID" ] && [[ "$IDENTITY" != *"(${APPLE_TEAM_ID})"* ]]; then
+            echo "error: Developer ID identity does not match APPLE_TEAM_ID=${APPLE_TEAM_ID}" >&2
+            exit 1
+          fi
 
           for bin in dist/google-messages-bridge-darwin-arm64 dist/google-messages-bridge-darwin-x64; do
             chmod 0755 "$bin"
-            codesign --force --options runtime --timestamp --sign "$MACOS_CODESIGN_IDENTITY" "$bin"
+            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$IDENTITY" "$bin"
             codesign --verify --strict --verbose=2 "$bin"
           done
 
@@ -201,22 +229,30 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_DRAFT: ${{ github.event.inputs.draft }}
           REF_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
           MACOS_SIGNED: ${{ needs.sign-macos.outputs.signed }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "error: manual release dispatch must run from refs/heads/main (got '${GITHUB_REF}')" >&2
+              exit 1
+            fi
             TAG="$INPUT_TAG"
             if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "error: tag must match vX.Y.Z (got '$TAG')" >&2
               exit 1
             fi
             DRAFT_FLAG="--draft"
+            EDIT_DRAFT_FLAG="--draft"
             if [ "$INPUT_DRAFT" = "false" ]; then
               DRAFT_FLAG=""
+              EDIT_DRAFT_FLAG="--draft=false"
             fi
           else
             TAG="$REF_NAME"
             DRAFT_FLAG=""
+            EDIT_DRAFT_FLAG="--draft=false"
           fi
 
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
@@ -225,6 +261,7 @@ jobs:
             echo ""
             echo "Standalone AGPL-3.0 sidecar binaries for Ditto Desktop (downloaded on demand and SHA-256 verified before execution)."
             echo ""
+            echo "- Commit: \`${TARGET_SHA}\`"
             echo "- macOS Developer ID signing/notarization: \`${MACOS_SIGNED}\`"
             echo ""
             echo "### SHA-256 Checksums"
@@ -233,11 +270,28 @@ jobs:
             echo '```'
           } > "$NOTES_FILE"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            EXISTING_TAG_SHA="$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}" | awk 'END {print $1}')"
+            if [ -n "$EXISTING_TAG_SHA" ] && [ "$EXISTING_TAG_SHA" != "$TARGET_SHA" ]; then
+              echo "error: tag ${TAG} already points to ${EXISTING_TAG_SHA}, not built commit ${TARGET_SHA}" >&2
+              exit 1
+            fi
+          fi
+
+          if RELEASE_JSON="$(gh release view "$TAG" --json isDraft 2>/dev/null)"; then
+            IS_DRAFT="$(printf '%s' "$RELEASE_JSON" | jq -r '.isDraft')"
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "error: release ${TAG} is already published; refusing to overwrite assets and break pinned SHA-256 digests" >&2
+              exit 1
+            fi
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" \
+              --target "$TARGET_SHA" \
+              --notes-file "$NOTES_FILE" \
+              $EDIT_DRAFT_FLAG
           else
             gh release create "$TAG" release-assets/* \
+              --target "$TARGET_SHA" \
               --title "Google Messages Bridge ${TAG}" \
               --notes-file "$NOTES_FILE" \
               $DRAFT_FLAG

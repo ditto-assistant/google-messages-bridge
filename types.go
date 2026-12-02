@@ -56,8 +56,15 @@ type pairing interface {
 	Close()
 }
 
+const (
+	syncModeDefault = ""
+	syncModeCatalog = "catalog"
+	syncModeLive    = "live"
+)
+
 type bridgeSession interface {
-	Sync(context.Context, syncCursor, *time.Time, int) ([]rawMessage, []conversationThread, syncCursor, error)
+	Sync(context.Context, syncCursor, *time.Time, int, string) ([]rawMessage, []conversationThread, syncCursor, error)
+	FetchThreadMessages(context.Context, string, string, int) ([]rawMessage, *conversationThread, string, bool, error)
 	Send(context.Context, string, string) (rawMessage, error)
 	Close()
 }

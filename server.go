@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,12 +20,13 @@ import (
 )
 
 const (
-	maxRequestBody     = 1 << 20
-	pairingTTL         = 5 * time.Minute
-	sessionIdleTTL     = 30 * time.Minute
-	maxSyncLimit       = 500
-	defaultSyncLimit   = 500
-	minimumBridgeToken = 32
+	maxRequestBody         = 1 << 20
+	pairingTTL             = 5 * time.Minute
+	sessionIdleTTL         = 30 * time.Minute
+	maxSyncLimit           = 500
+	defaultSyncLimit       = 500
+	defaultThreadPageLimit = 50
+	minimumBridgeToken     = 32
 )
 
 type pairResult struct {
@@ -83,6 +85,7 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /healthz", health)
 	mux.Handle("POST /v1/connect", s.authenticate(http.HandlerFunc(s.handleConnect)))
 	mux.Handle("POST /v1/sync", s.authenticate(http.HandlerFunc(s.handleSync)))
+	mux.Handle("POST /v1/thread-messages", s.authenticate(http.HandlerFunc(s.handleThreadMessages)))
 	mux.Handle("POST /v1/send", s.authenticate(http.HandlerFunc(s.handleSend)))
 	return mux
 }
@@ -204,6 +207,7 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request) {
 		Cursor      string      `json:"cursor"`
 		Since       string      `json:"since"`
 		Limit       int         `json:"limit"`
+		Mode        string      `json:"mode"`
 	}
 	if err := decodeRequest(r, &request); err != nil {
 		writeClientError(w, http.StatusBadRequest, err)
@@ -212,6 +216,11 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request) {
 	sessionValue := stringCredential(request.Credentials, "session")
 	if sessionValue == "" {
 		writeClientError(w, http.StatusBadRequest, errors.New("session is required"))
+		return
+	}
+	mode := strings.TrimSpace(request.Mode)
+	if mode != syncModeDefault && mode != syncModeCatalog && mode != syncModeLive {
+		writeClientError(w, http.StatusBadRequest, errors.New("mode must be empty, catalog, or live"))
 		return
 	}
 	cursor, err := decodeCursor(request.Cursor)
@@ -239,13 +248,13 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request) {
 	bridge, err := s.getSession(r.Context(), sessionValue)
 	if err != nil {
 		s.logger.Warn().Err(err).Msg("failed to open Google Messages session")
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "session could not connect; reconnect Google Messages"})
+		writeUpstreamError(w, err, "session could not connect; reconnect Google Messages")
 		return
 	}
-	messages, threads, next, err := bridge.Sync(r.Context(), cursor, since, limit)
+	messages, threads, next, err := bridge.Sync(r.Context(), cursor, since, limit, mode)
 	if err != nil {
 		s.logger.Warn().Err(err).Msg("Google Messages sync failed")
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "sync failed; ensure the Android phone is online"})
+		writeUpstreamError(w, err, "sync failed; ensure the Android phone is online")
 		return
 	}
 	nextValue, err := encodeCursor(next)
@@ -255,6 +264,60 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "threads": threads, "nextCursor": nextValue})
+}
+
+func (s *server) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Credentials credentials `json:"credentials"`
+		ThreadID    string      `json:"threadId"`
+		Cursor      string      `json:"cursor"`
+		Limit       int         `json:"limit"`
+	}
+	if err := decodeRequest(r, &request); err != nil {
+		writeClientError(w, http.StatusBadRequest, err)
+		return
+	}
+	sessionValue := stringCredential(request.Credentials, "session")
+	request.ThreadID = strings.TrimSpace(request.ThreadID)
+	if sessionValue == "" || request.ThreadID == "" {
+		writeClientError(w, http.StatusBadRequest, errors.New("session and threadId are required"))
+		return
+	}
+	limit := request.Limit
+	if limit == 0 {
+		limit = defaultThreadPageLimit
+	}
+	if limit < 1 || limit > maxThreadMessagesLimit {
+		writeClientError(w, http.StatusBadRequest, fmt.Errorf("limit must be between 1 and %d", maxThreadMessagesLimit))
+		return
+	}
+	if request.Cursor != "" {
+		if _, err := decodeMessageCursor(request.Cursor); err != nil {
+			writeClientError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	bridge, err := s.getSession(r.Context(), sessionValue)
+	if err != nil {
+		s.logger.Warn().Err(err).Msg("failed to open Google Messages session")
+		writeUpstreamError(w, err, "session could not connect; reconnect Google Messages")
+		return
+	}
+	messages, thread, nextCursor, hasMore, err := bridge.FetchThreadMessages(r.Context(), request.ThreadID, request.Cursor, limit)
+	if err != nil {
+		s.logger.Warn().Err(err).Str("thread_id", request.ThreadID).Msg("Google Messages thread fetch failed")
+		writeUpstreamError(w, err, "failed to load messages; ensure the Android phone is online")
+		return
+	}
+	response := map[string]any{
+		"messages":   messages,
+		"nextCursor": nextCursor,
+		"hasMore":    hasMore,
+	}
+	if thread != nil {
+		response["thread"] = thread
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -280,16 +343,33 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	bridge, err := s.getSession(r.Context(), sessionValue)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "session could not connect; reconnect Google Messages"})
+		writeUpstreamError(w, err, "session could not connect; reconnect Google Messages")
 		return
 	}
 	message, err := bridge.Send(r.Context(), request.ThreadID, request.Text)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("thread_id", request.ThreadID).Msg("Google Messages send failed")
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "send failed; ensure the Android phone is online and Google Messages is the default SMS app"})
+		writeUpstreamError(w, err, "send failed; ensure the Android phone is online and Google Messages is the default SMS app")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": message})
+}
+
+func writeUpstreamError(w http.ResponseWriter, err error, fallbackMessage string) {
+	var rl *rateLimitError
+	if errors.As(err, &rl) {
+		secs := int(rl.RetryAfter.Seconds())
+		if secs < 1 {
+			secs = int(defaultRateLimitRetry.Seconds())
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":             "Google Messages is temporarily rate-limiting requests; retrying shortly",
+			"retryAfterSeconds": secs,
+		})
+		return
+	}
+	writeJSON(w, http.StatusBadGateway, map[string]string{"error": fallbackMessage})
 }
 
 func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, error) {

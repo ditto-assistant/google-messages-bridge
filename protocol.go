@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,13 +33,86 @@ func init() {
 }
 
 const (
-	defaultHistoryWindow    = 30 * 24 * time.Hour
-	liveOverlap             = 5 * time.Minute
-	conversationPageSize    = 100
-	messagePageSize         = 50
-	maxProtocolCallsPerSync = 20
-	maxOpaqueSessionBytes   = 1 << 20
+	defaultHistoryWindow     = 30 * 24 * time.Hour
+	liveOverlap              = 5 * time.Minute
+	conversationPageSize     = 100
+	messagePageSize          = 50
+	maxThreadMessagesLimit   = 100
+	maxProtocolCallsPerSync  = 20
+	maxLiveProtocolCalls     = 8
+	maxBatchFreshInboxChecks = 3
+	maxLiveBufferedMessages  = 500
+	maxLiveBufferedThreads   = 200
+	maxOpaqueSessionBytes    = 1 << 20
+	defaultRateLimitRetry    = 60 * time.Second
+	minRateLimitRetry        = 15 * time.Second
+	maxRateLimitRetry        = time.Hour
 )
+
+type rateLimitError struct {
+	RetryAfter time.Duration
+	Err        error
+}
+
+func (e *rateLimitError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("rate limited by Google Messages: %v", e.Err)
+	}
+	return "rate limited by Google Messages"
+}
+
+func (e *rateLimitError) Unwrap() error {
+	return e.Err
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(raw, 64); err == nil && secs > 0 {
+		return time.Duration(secs * float64(time.Second))
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		if delta := when.Sub(now); delta > 0 {
+			return delta
+		}
+	}
+	return 0
+}
+
+func clampRateLimitRetry(d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultRateLimitRetry
+	}
+	if d < minRateLimitRetry {
+		return minRateLimitRetry
+	}
+	if d > maxRateLimitRetry {
+		return maxRateLimitRetry
+	}
+	return d
+}
+
+func classifyRateLimit(err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *rateLimitError
+	if errors.As(err, &existing) {
+		return err
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Resp != nil && httpErr.Resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter := clampRateLimitRetry(parseRetryAfter(httpErr.Resp.Header.Get("Retry-After"), time.Now().UTC()))
+		return &rateLimitError{RetryAfter: retryAfter, Err: err}
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "resource_exhausted") {
+		return &rateLimitError{RetryAfter: defaultRateLimitRetry, Err: err}
+	}
+	return err
+}
 
 type libGMProtocol struct {
 	logger zerolog.Logger
@@ -230,12 +305,22 @@ type gmSyncClient interface {
 	Disconnect()
 }
 
+type cachedConversation struct {
+	conv     *gmproto.Conversation
+	archived bool
+}
+
 type libGMSession struct {
 	client gmSyncClient
 	cancel context.CancelFunc
 	logger zerolog.Logger
 	mu     sync.Mutex
 	once   sync.Once
+
+	liveMu       sync.Mutex
+	liveMessages map[string]rawMessage
+	liveThreads  map[string]conversationThread
+	convCache    map[string]cachedConversation
 }
 
 type gmSessionClient interface {
@@ -244,6 +329,10 @@ type gmSessionClient interface {
 }
 
 func connectAndWaitForSession(waitCtx, sessionCtx context.Context, client gmSessionClient, timeout time.Duration) error {
+	return connectAndWaitForSessionWithEvents(waitCtx, sessionCtx, client, timeout, nil)
+}
+
+func connectAndWaitForSessionWithEvents(waitCtx, sessionCtx context.Context, client gmSessionClient, timeout time.Duration, onEvent func(any)) error {
 	ready := make(chan struct{})
 	fatal := make(chan error, 1)
 	var readyOnce sync.Once
@@ -259,6 +348,9 @@ func connectAndWaitForSession(waitCtx, sessionCtx context.Context, client gmSess
 			case fatal <- value.Error:
 			default:
 			}
+		}
+		if onEvent != nil {
+			onEvent(event)
 		}
 	})
 	if err := client.Connect(sessionCtx); err != nil {
@@ -298,12 +390,256 @@ func (p *libGMProtocol) OpenSession(ctx context.Context, opaque string) (bridgeS
 	// Pooled sessions outlive the HTTP request that opened them; tie the
 	// long-polling loop to a session-scoped context cancelled in Close().
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
-	if err := connectAndWaitForSession(ctx, sessionCtx, client, 30*time.Second); err != nil {
+	sess := &libGMSession{client: client, cancel: sessionCancel, logger: p.logger}
+	if err := connectAndWaitForSessionWithEvents(ctx, sessionCtx, client, 30*time.Second, sess.handleLiveEvent); err != nil {
 		client.Disconnect()
 		sessionCancel()
 		return nil, err
 	}
-	return &libGMSession{client: client, cancel: sessionCancel, logger: p.logger}, nil
+	return sess, nil
+}
+
+func (s *libGMSession) handleLiveEvent(event any) {
+	switch value := event.(type) {
+	case *gmproto.Conversation:
+		if value == nil {
+			return
+		}
+		rawID := value.GetConversationID()
+		if strings.TrimSpace(rawID) == "" {
+			return
+		}
+		s.liveMu.Lock()
+		defer s.liveMu.Unlock()
+		if isSpamOrDeletedConversation(value) {
+			delete(s.convCache, rawID)
+			delete(s.liveThreads, rawID)
+			return
+		}
+		archived := isArchivedConversation(value, gmproto.ListConversationsRequest_UNKNOWN)
+		if s.convCache == nil {
+			s.convCache = make(map[string]cachedConversation)
+		}
+		s.convCache[rawID] = cachedConversation{conv: value, archived: archived}
+		if thread, ok := normalizeConversation(value, archived); ok {
+			if s.liveThreads == nil {
+				s.liveThreads = make(map[string]conversationThread)
+			}
+			s.liveThreads[rawID] = thread
+			s.trimLiveThreadsLocked()
+		}
+	case *libgm.WrappedMessage:
+		if value == nil || value.Message == nil || value.IsOld {
+			return
+		}
+		convID := value.Message.GetConversationID()
+		if strings.TrimSpace(convID) == "" {
+			return
+		}
+		s.liveMu.Lock()
+		defer s.liveMu.Unlock()
+		var conv *gmproto.Conversation
+		var archived bool
+		if cached, ok := s.convCache[convID]; ok {
+			if isSpamOrDeletedConversation(cached.conv) {
+				return
+			}
+			conv = cached.conv
+			archived = cached.archived
+		} else {
+			conv = &gmproto.Conversation{ConversationID: convID}
+		}
+		normalized, ok := normalizeMessage(value.Message, conv, archived)
+		if !ok {
+			return
+		}
+		if s.liveMessages == nil {
+			s.liveMessages = make(map[string]rawMessage)
+		}
+		s.liveMessages[normalized.MessageID] = normalized
+		s.trimLiveMessagesLocked()
+		if existing, ok := s.liveThreads[convID]; ok {
+			if normalized.Timestamp.After(existing.LastMessageAt) {
+				existing.LastMessageAt = normalized.Timestamp
+				s.liveThreads[convID] = existing
+			}
+		} else {
+			if s.liveThreads == nil {
+				s.liveThreads = make(map[string]conversationThread)
+			}
+			s.liveThreads[convID] = conversationThread{
+				LastMessageAt: normalized.Timestamp,
+				ThreadID:      convID,
+				ThreadName:    normalized.ThreadName,
+				ThreadKind:    normalized.ThreadKind,
+				Archived:      normalized.ThreadArchived,
+			}
+			s.trimLiveThreadsLocked()
+		}
+	}
+}
+
+func (s *libGMSession) trimLiveMessagesLocked() {
+	for len(s.liveMessages) > maxLiveBufferedMessages {
+		var oldestID string
+		var oldestTS time.Time
+		first := true
+		for id, msg := range s.liveMessages {
+			if first || msg.Timestamp.Before(oldestTS) || (msg.Timestamp.Equal(oldestTS) && id < oldestID) {
+				oldestID = id
+				oldestTS = msg.Timestamp
+				first = false
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.liveMessages, oldestID)
+	}
+}
+
+func (s *libGMSession) trimLiveThreadsLocked() {
+	for len(s.liveThreads) > maxLiveBufferedThreads {
+		var oldestID string
+		var oldestTS time.Time
+		first := true
+		for id, thread := range s.liveThreads {
+			if first || thread.LastMessageAt.Before(oldestTS) || (thread.LastMessageAt.Equal(oldestTS) && id < oldestID) {
+				oldestID = id
+				oldestTS = thread.LastMessageAt
+				first = false
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.liveThreads, oldestID)
+	}
+}
+
+func (s *libGMSession) cacheConversations(byID map[string]*gmproto.Conversation, archivedByID map[string]bool) {
+	if len(byID) == 0 {
+		return
+	}
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	if s.convCache == nil {
+		s.convCache = make(map[string]cachedConversation, len(byID))
+	}
+	for id, conv := range byID {
+		s.convCache[id] = cachedConversation{conv: conv, archived: archivedByID[id]}
+	}
+}
+
+func (s *libGMSession) getCachedConversation(threadID string) (cachedConversation, bool) {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	entry, ok := s.convCache[threadID]
+	return entry, ok
+}
+
+func (s *libGMSession) putCachedConversation(threadID string, conv *gmproto.Conversation, archived bool) {
+	if conv == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	if s.convCache == nil {
+		s.convCache = make(map[string]cachedConversation)
+	}
+	s.convCache[threadID] = cachedConversation{conv: conv, archived: archived}
+}
+
+// peekLiveEvents returns a snapshot of up to limit buffered live messages and
+// buffered live thread updates without removing them yet, so a subsequent RPC
+// error cannot drop live messages. Call ackLiveEvents once the response succeeds.
+func (s *libGMSession) peekLiveEvents(limit int, threadFilter string) ([]rawMessage, []conversationThread) {
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+
+	msgs := make([]rawMessage, 0)
+	if len(s.liveMessages) > 0 {
+		candidates := make([]rawMessage, 0, len(s.liveMessages))
+		for _, msg := range s.liveMessages {
+			if threadFilter != "" && msg.ThreadID != threadFilter {
+				continue
+			}
+			candidates = append(candidates, msg)
+		}
+		sortRawMessages(candidates)
+		if limit > 0 && len(candidates) > limit {
+			candidates = candidates[len(candidates)-limit:]
+		}
+		msgs = candidates
+	}
+
+	var threads []conversationThread
+	if threadFilter == "" && len(s.liveThreads) > 0 {
+		threads = make([]conversationThread, 0, len(s.liveThreads))
+		for _, thread := range s.liveThreads {
+			threads = append(threads, thread)
+		}
+	}
+	return msgs, threads
+}
+
+func (s *libGMSession) ackLiveEvents(msgs []rawMessage, threads []conversationThread) {
+	if len(msgs) == 0 && len(threads) == 0 {
+		return
+	}
+	s.liveMu.Lock()
+	defer s.liveMu.Unlock()
+	for _, msg := range msgs {
+		if existing, ok := s.liveMessages[msg.MessageID]; ok && existing.Timestamp.Equal(msg.Timestamp) {
+			delete(s.liveMessages, msg.MessageID)
+		}
+	}
+	for _, thread := range threads {
+		if existing, ok := s.liveThreads[thread.ThreadID]; ok && !existing.LastMessageAt.After(thread.LastMessageAt) {
+			delete(s.liveThreads, thread.ThreadID)
+		}
+	}
+}
+
+func sortRawMessages(messages []rawMessage) {
+	sort.Slice(messages, func(i, j int) bool {
+		if messages[i].Timestamp.Equal(messages[j].Timestamp) {
+			return messages[i].MessageID < messages[j].MessageID
+		}
+		return messages[i].Timestamp.Before(messages[j].Timestamp)
+	})
+}
+
+func mergeThreads(base []conversationThread, live []conversationThread) []conversationThread {
+	if len(live) == 0 {
+		return base
+	}
+	byID := make(map[string]int, len(base))
+	out := make([]conversationThread, len(base))
+	copy(out, base)
+	for i, thread := range out {
+		byID[thread.ThreadID] = i
+	}
+	for _, lt := range live {
+		if idx, exists := byID[lt.ThreadID]; exists {
+			if lt.LastMessageAt.After(out[idx].LastMessageAt) {
+				out[idx].LastMessageAt = lt.LastMessageAt
+			}
+			if strings.TrimSpace(lt.ThreadName) != "" && (strings.TrimSpace(out[idx].ThreadName) == "" || out[idx].ThreadName == out[idx].ThreadID) {
+				out[idx].ThreadName = lt.ThreadName
+			}
+			continue
+		}
+		byID[lt.ThreadID] = len(out)
+		out = append(out, lt)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Archived != out[j].Archived {
+			return !out[i].Archived
+		}
+		return out[i].LastMessageAt.After(out[j].LastMessageAt)
+	})
+	return out
 }
 
 func (s *libGMSession) Close() {
@@ -315,26 +651,378 @@ func (s *libGMSession) Close() {
 	})
 }
 
-func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.Time, limit int) ([]rawMessage, []conversationThread, syncCursor, error) {
+// FetchThreadMessages fetches a single page of messages for one conversation on
+// demand (no 30-day history cutoff), used when a user taps a conversation or
+// scrolls up for older history.
+func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCursor string, limit int) ([]rawMessage, *conversationThread, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx)
-	if err != nil {
-		return nil, nil, cursor, err
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil, nil, "", false, errors.New("threadId is required")
 	}
-	threads := make([]conversationThread, 0, len(conversations))
+	if limit <= 0 {
+		limit = messagePageSize
+	}
+	if limit > maxThreadMessagesLimit {
+		limit = maxThreadMessagesLimit
+	}
+	messageCursor, err := decodeMessageCursor(rawCursor)
+	if err != nil {
+		return nil, nil, "", false, err
+	}
+
+	var conv *gmproto.Conversation
+	var archived bool
+	if cached, ok := s.getCachedConversation(threadID); ok && cached.conv != nil {
+		conv = cached.conv
+		archived = cached.archived
+	} else {
+		conv, err = s.client.GetConversation(ctx, threadID)
+		if err != nil {
+			return nil, nil, "", false, classifyRateLimit(fmt.Errorf("get conversation %s: %w", threadID, err))
+		}
+		if conv != nil {
+			archived = isArchivedConversation(conv, gmproto.ListConversationsRequest_UNKNOWN)
+			s.putCachedConversation(threadID, conv, archived)
+		}
+	}
+	if conv == nil {
+		conv = &gmproto.Conversation{ConversationID: threadID}
+	}
+	if isSpamOrDeletedConversation(conv) {
+		return []rawMessage{}, nil, "", false, nil
+	}
+
+	response, err := s.client.FetchMessages(ctx, threadID, int64(limit), messageCursor)
+	if err != nil {
+		return nil, nil, "", false, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", threadID, err))
+	}
+
+	messages := make([]rawMessage, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	for _, message := range response.GetMessages() {
+		normalized, ok := normalizeMessage(message, conv, archived)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[normalized.MessageID]; dup {
+			continue
+		}
+		seen[normalized.MessageID] = struct{}{}
+		messages = append(messages, normalized)
+	}
+	// When loading the latest page (no cursor), merge any live long-poll messages
+	// buffered for this thread up to remaining page capacity so newly arriving
+	// messages appear immediately without evicting older RPC messages past nextCursor.
+	var deliveredLive []rawMessage
+	if rawCursor == "" && len(messages) < limit {
+		peekedLive, _ := s.peekLiveEvents(limit-len(messages), threadID)
+		for _, msg := range peekedLive {
+			if _, dup := seen[msg.MessageID]; dup {
+				deliveredLive = append(deliveredLive, msg)
+				continue
+			}
+			if len(messages) >= limit {
+				break
+			}
+			seen[msg.MessageID] = struct{}{}
+			messages = append(messages, msg)
+			deliveredLive = append(deliveredLive, msg)
+		}
+	}
+	sortRawMessages(messages)
+
+	nextCursor, hasMore, err := encodeMessageCursor(response.GetCursor())
+	if err != nil {
+		return nil, nil, "", false, err
+	}
+	if rawCursor != "" && nextCursor == rawCursor {
+		nextCursor = ""
+		hasMore = false
+	}
+	s.ackLiveEvents(deliveredLive, nil)
+	var threadPtr *conversationThread
+	if thread, ok := normalizeConversation(conv, archived); ok {
+		threadPtr = &thread
+	}
+	return messages, threadPtr, nextCursor, hasMore, nil
+}
+
+func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.Time, limit int, mode string) ([]rawMessage, []conversationThread, syncCursor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nowMicros := time.Now().UTC().UnixMicro()
+
+	// Catalog-only mode: return the full contacts/conversations catalog plus any
+	// buffered live push messages without crawling message history for 200 threads.
+	if mode == syncModeCatalog {
+		conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, true)
+		if err != nil {
+			return nil, nil, cursor, classifyRateLimit(err)
+		}
+		s.cacheConversations(byID, archivedByID)
+		threads := buildConversationThreads(conversations, archivedByID)
+		liveMsgs, liveThreads := s.peekLiveEvents(limit, "")
+		threads = mergeThreads(threads, liveThreads)
+		if cursor.Version == 0 {
+			// Leave AfterMicros unset so a subsequent default-mode sync can still
+			// select its intended history window or supplied since value.
+			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive}
+		}
+		s.ackLiveEvents(liveMsgs, liveThreads)
+		s.logger.Info().
+			Int("listed_conversations", len(conversations)).
+			Int("dropped_spam_conversations", droppedSpam).
+			Int("catalog_threads", len(threads)).
+			Int("live_messages", len(liveMsgs)).
+			Str("sync_mode", mode).
+			Msg("prepared Google Messages catalog sync")
+		return liveMsgs, threads, cursor, nil
+	}
+
+	// Live delta mode: list INBOX only (1 RPC instead of 2), drain live push
+	// events, and check only recently active inbox threads within a small budget.
+	if mode == syncModeLive {
+		conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, false)
+		if err != nil {
+			return nil, nil, cursor, classifyRateLimit(err)
+		}
+		s.cacheConversations(byID, archivedByID)
+		threads := buildConversationThreads(conversations, archivedByID)
+		liveMsgs, liveThreads := s.peekLiveEvents(limit, "")
+		threads = mergeThreads(threads, liveThreads)
+
+		sinceMicros := nowMicros - liveOverlap.Microseconds()
+		highWaterMicros := nowMicros
+		var queue []string
+		convIdx := 0
+		resumeMsgCursor := ""
+		if cursor.Phase == cursorPhaseLive && len(cursor.ConversationIDs) > 0 && cursor.SinceMicros > 0 {
+			sinceMicros = cursor.SinceMicros
+			if cursor.HighWaterMicros > 0 {
+				highWaterMicros = cursor.HighWaterMicros
+			}
+			queue = cursor.ConversationIDs
+			convIdx = max(0, min(cursor.ConversationIndex, len(queue)))
+			resumeMsgCursor = cursor.MessageCursor
+		} else {
+			if cursor.Phase == cursorPhaseLive && cursor.AfterMicros > 0 {
+				sinceMicros = cursor.AfterMicros - liveOverlap.Microseconds()
+			} else if since != nil {
+				sinceMicros = since.UTC().UnixMicro()
+			}
+			eligible := make([]*gmproto.Conversation, 0, len(conversations))
+			for _, conversation := range conversations {
+				if conversation.GetLastMessageTimestamp() < sinceMicros {
+					continue
+				}
+				eligible = append(eligible, conversation)
+			}
+			// Sort oldest-first within the live window so if more than
+			// maxCursorConversationIDs conversations are eligible, clamping
+			// highWaterMicros to the earliest omitted conversation guarantees
+			// the next tick picks up the remaining newer ones without skips.
+			sort.SliceStable(eligible, func(i, j int) bool {
+				return eligible[i].GetLastMessageTimestamp() < eligible[j].GetLastMessageTimestamp()
+			})
+			if len(eligible) > maxCursorConversationIDs {
+				omittedTS := eligible[maxCursorConversationIDs].GetLastMessageTimestamp()
+				if omittedTS > 0 && omittedTS < highWaterMicros {
+					highWaterMicros = omittedTS
+				}
+				eligible = eligible[:maxCursorConversationIDs]
+			}
+			queue = make([]string, 0, len(eligible))
+			for _, conversation := range eligible {
+				queue = append(queue, conversation.GetConversationID())
+			}
+		}
+
+		messages := make([]rawMessage, 0, min(limit, max(len(liveMsgs), 32)))
+		seen := make(map[string]struct{}, limit)
+		deliveredLive := make([]rawMessage, 0, len(liveMsgs))
+		allChecked := true
+		for _, msg := range liveMsgs {
+			if len(messages) >= limit {
+				allChecked = false
+				break
+			}
+			if _, dup := seen[msg.MessageID]; dup {
+				deliveredLive = append(deliveredLive, msg)
+				continue
+			}
+			seen[msg.MessageID] = struct{}{}
+			messages = append(messages, msg)
+			deliveredLive = append(deliveredLive, msg)
+		}
+
+		protocolCalls := 0
+		for convIdx < len(queue) {
+			cid := queue[convIdx]
+			conversation, ok := byID[cid]
+			if !ok {
+				if protocolCalls >= maxLiveProtocolCalls {
+					allChecked = false
+					break
+				}
+				fetchedConv, getErr := s.client.GetConversation(ctx, cid)
+				if getErr != nil {
+					return nil, threads, cursor, classifyRateLimit(fmt.Errorf("get conversation %s: %w", cid, getErr))
+				}
+				protocolCalls++
+				if fetchedConv == nil || isSpamOrDeletedConversation(fetchedConv) {
+					convIdx++
+					resumeMsgCursor = ""
+					continue
+				}
+				conversation = fetchedConv
+				archivedByID[cid] = isArchivedConversation(fetchedConv, gmproto.ListConversationsRequest_UNKNOWN)
+			}
+			var pageCursor *gmproto.Cursor
+			prevEncodedCursor := resumeMsgCursor
+			if resumeMsgCursor != "" {
+				decoded, decErr := decodeMessageCursor(resumeMsgCursor)
+				if decErr != nil {
+					return nil, threads, cursor, decErr
+				}
+				pageCursor = decoded
+			}
+			for {
+				if len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
+					allChecked = false
+					resumeMsgCursor = prevEncodedCursor
+					break
+				}
+				count := int64(min(messagePageSize, limit-len(messages)))
+				response, err := s.client.FetchMessages(ctx, cid, count, pageCursor)
+				if err != nil {
+					return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", cid, err))
+				}
+				protocolCalls++
+				rawPage := response.GetMessages()
+				oldestPageTS := int64(0)
+				hitLimitMidPage := false
+				for i, message := range rawPage {
+					ts := message.GetTimestamp()
+					if ts > 0 && (oldestPageTS == 0 || ts < oldestPageTS) {
+						oldestPageTS = ts
+					}
+					if ts < sinceMicros {
+						continue
+					}
+					normalized, ok := normalizeMessage(message, conversation, archivedByID[cid])
+					if !ok {
+						continue
+					}
+					if _, dup := seen[normalized.MessageID]; dup {
+						continue
+					}
+					seen[normalized.MessageID] = struct{}{}
+					messages = append(messages, normalized)
+					if len(messages) == limit {
+						for _, rem := range rawPage[i+1:] {
+							if rem.GetTimestamp() >= sinceMicros {
+								hitLimitMidPage = true
+								break
+							}
+						}
+						break
+					}
+				}
+				if hitLimitMidPage {
+					allChecked = false
+					resumeMsgCursor = prevEncodedCursor
+					break
+				}
+				nextPageCursor := response.GetCursor()
+				nextEncodedCursor, pageHasMore, encodeErr := encodeMessageCursor(nextPageCursor)
+				if encodeErr != nil {
+					allChecked = false
+					resumeMsgCursor = prevEncodedCursor
+					break
+				}
+				if !pageHasMore || len(rawPage) == 0 || (oldestPageTS > 0 && oldestPageTS < sinceMicros) {
+					break
+				}
+				if nextEncodedCursor != "" && nextEncodedCursor == prevEncodedCursor {
+					break
+				}
+				prevEncodedCursor = nextEncodedCursor
+				pageCursor = nextPageCursor
+			}
+			if !allChecked {
+				break
+			}
+			convIdx++
+			resumeMsgCursor = ""
+		}
+		sortRawMessages(messages)
+		if cursor.Phase != cursorPhaseBatch {
+			if allChecked {
+				cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: highWaterMicros}
+			} else {
+				after := cursor.AfterMicros
+				if cursor.Version == 0 {
+					after = sinceMicros
+				}
+				remaining := queue[convIdx:]
+				candidate := syncCursor{
+					Version:           cursorVersion,
+					Phase:             cursorPhaseLive,
+					AfterMicros:       after,
+					SinceMicros:       sinceMicros,
+					HighWaterMicros:   highWaterMicros,
+					ConversationIDs:   remaining,
+					ConversationIndex: 0,
+					MessageCursor:     resumeMsgCursor,
+				}
+				// Ensure the serialized live resume cursor stays within maxCursorBytes.
+				// If trimming is required, clamp HighWaterMicros to the earliest trimmed
+				// conversation so nothing trimmed is skipped on the following tick.
+				for len(candidate.ConversationIDs) > 1 {
+					if _, encErr := encodeCursor(candidate); encErr == nil {
+						break
+					}
+					droppedID := candidate.ConversationIDs[len(candidate.ConversationIDs)-1]
+					if droppedConv := byID[droppedID]; droppedConv != nil {
+						if ts := droppedConv.GetLastMessageTimestamp(); ts > 0 && ts < candidate.HighWaterMicros {
+							candidate.HighWaterMicros = ts
+						}
+					}
+					candidate.ConversationIDs = candidate.ConversationIDs[:len(candidate.ConversationIDs)-1]
+				}
+				cursor = candidate
+			}
+		}
+		s.ackLiveEvents(deliveredLive, liveThreads)
+		s.logger.Info().
+			Int("listed_conversations", len(conversations)).
+			Int("dropped_spam_conversations", droppedSpam).
+			Int("protocol_calls", protocolCalls).
+			Int("messages", len(messages)).
+			Str("sync_mode", mode).
+			Msg("completed Google Messages live sync")
+		return messages, threads, cursor, nil
+	}
+
+	conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, true)
+	if err != nil {
+		return nil, nil, cursor, classifyRateLimit(err)
+	}
+	s.cacheConversations(byID, archivedByID)
+	threads := buildConversationThreads(conversations, archivedByID)
 	archivedCount := 0
 	for _, conversation := range conversations {
-		archived := archivedByID[conversation.GetConversationID()]
-		if archived {
+		if archivedByID[conversation.GetConversationID()] {
 			archivedCount++
 		}
-		if thread, ok := normalizeConversation(conversation, archived); ok {
-			threads = append(threads, thread)
-		}
 	}
-	nowMicros := time.Now().UTC().UnixMicro()
+	liveMsgs, liveThreads := s.peekLiveEvents(limit, "")
+	threads = mergeThreads(threads, liveThreads)
+
 	if cursor.Version == 0 || cursor.Phase == cursorPhaseLive {
 		sinceMicros := nowMicros - defaultHistoryWindow.Microseconds()
 		if cursor.Phase == cursorPhaseLive && cursor.AfterMicros > 0 {
@@ -345,7 +1033,11 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		ids := make([]string, 0, len(conversations))
 		var archivedIDs []string
 		for _, conversation := range conversations {
-			if cursor.Phase == cursorPhaseLive && conversation.GetLastMessageTimestamp() < sinceMicros {
+			// Skip conversations whose latest message is already older than the
+			// history window so initial backfill does not waste RPCs on ancient
+			// threads. Every conversation is still returned in threads[] and can
+			// be fetched on demand via /v1/thread-messages when tapped.
+			if lastTS := conversation.GetLastMessageTimestamp(); lastTS > 0 && lastTS < sinceMicros {
 				continue
 			}
 			cid := conversation.GetConversationID()
@@ -364,7 +1056,58 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 
 	messages := make([]rawMessage, 0, limit)
 	seen := make(map[string]struct{}, limit)
+	for _, msg := range liveMsgs {
+		if len(messages) >= limit {
+			break
+		}
+		if _, dup := seen[msg.MessageID]; dup {
+			continue
+		}
+		seen[msg.MessageID] = struct{}{}
+		messages = append(messages, msg)
+	}
+
 	protocolCalls := 0
+	// During a multi-page batch backfill, check a bounded number of inbox
+	// conversations that received new messages after HighWaterMicros so fresh
+	// activity is never starved behind an older backfill queue.
+	if cursor.Phase == cursorPhaseBatch && cursor.HighWaterMicros > 0 && cursor.ConversationIndex > 0 {
+		freshChecked := 0
+		for _, conversation := range conversations {
+			cid := conversation.GetConversationID()
+			if archivedByID[cid] || conversation.GetLastMessageTimestamp() <= cursor.HighWaterMicros {
+				continue
+			}
+			if freshChecked >= maxBatchFreshInboxChecks || len(messages) >= limit || protocolCalls >= maxProtocolCallsPerSync {
+				break
+			}
+			count := int64(min(messagePageSize, limit-len(messages)))
+			response, err := s.client.FetchMessages(ctx, cid, count, nil)
+			if err != nil {
+				return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", cid, err))
+			}
+			protocolCalls++
+			freshChecked++
+			for _, message := range response.GetMessages() {
+				if message.GetTimestamp() < cursor.HighWaterMicros-liveOverlap.Microseconds() {
+					continue
+				}
+				normalized, ok := normalizeMessage(message, conversation, false)
+				if !ok {
+					continue
+				}
+				if _, dup := seen[normalized.MessageID]; dup {
+					continue
+				}
+				seen[normalized.MessageID] = struct{}{}
+				messages = append(messages, normalized)
+				if len(messages) == limit {
+					break
+				}
+			}
+		}
+	}
+
 	for cursor.ConversationIndex < len(cursor.ConversationIDs) && len(messages) < limit && protocolCalls < maxProtocolCallsPerSync {
 		conversationID := cursor.ConversationIDs[cursor.ConversationIndex]
 		conversation := byID[conversationID]
@@ -373,7 +1116,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			conversation, err = s.client.GetConversation(ctx, conversationID)
 			protocolCalls++
 			if err != nil {
-				return nil, threads, cursor, fmt.Errorf("get conversation %s: %w", conversationID, err)
+				return nil, threads, cursor, classifyRateLimit(fmt.Errorf("get conversation %s: %w", conversationID, err))
 			}
 			archived = isArchivedConversation(conversation, gmproto.ListConversationsRequest_UNKNOWN) || cursor.isArchived(conversationID)
 		}
@@ -390,7 +1133,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		count := int64(min(messagePageSize, limit-len(messages)))
 		response, err := s.client.FetchMessages(ctx, conversationID, count, messageCursor)
 		if err != nil {
-			return nil, threads, cursor, fmt.Errorf("fetch messages for %s: %w", conversationID, err)
+			return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", conversationID, err))
 		}
 		protocolCalls++
 		oldestReached := false
@@ -436,22 +1179,30 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		Str("cursor_phase", cursorPhase).
 		Msg("prepared Google Messages sync catalog")
 
-	sort.Slice(messages, func(i, j int) bool {
-		if messages[i].Timestamp.Equal(messages[j].Timestamp) {
-			return messages[i].MessageID < messages[j].MessageID
-		}
-		return messages[i].Timestamp.Before(messages[j].Timestamp)
-	})
+	sortRawMessages(messages)
+	s.ackLiveEvents(liveMsgs, liveThreads)
 	if cursor.ConversationIndex >= len(cursor.ConversationIDs) {
 		cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: cursor.HighWaterMicros}
 	}
 	return messages, threads, cursor, nil
 }
 
-func (s *libGMSession) listConversations(ctx context.Context) ([]*gmproto.Conversation, map[string]*gmproto.Conversation, map[string]bool, int, error) {
+func buildConversationThreads(conversations []*gmproto.Conversation, archivedByID map[string]bool) []conversationThread {
+	threads := make([]conversationThread, 0, len(conversations))
+	for _, conversation := range conversations {
+		if thread, ok := normalizeConversation(conversation, archivedByID[conversation.GetConversationID()]); ok {
+			threads = append(threads, thread)
+		}
+	}
+	return threads
+}
+
+func (s *libGMSession) listConversations(ctx context.Context, includeArchive bool) ([]*gmproto.Conversation, map[string]*gmproto.Conversation, map[string]bool, int, error) {
 	folders := []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX,
-		gmproto.ListConversationsRequest_ARCHIVE,
+	}
+	if includeArchive {
+		folders = append(folders, gmproto.ListConversationsRequest_ARCHIVE)
 	}
 	seenTrimmed := make(map[string]struct{})
 	byID := make(map[string]*gmproto.Conversation)
@@ -510,7 +1261,7 @@ func (s *libGMSession) Send(ctx context.Context, threadID, text string) (rawMess
 	defer s.mu.Unlock()
 	conversation, err := s.client.GetConversation(ctx, threadID)
 	if err != nil {
-		return rawMessage{}, fmt.Errorf("get conversation: %w", err)
+		return rawMessage{}, classifyRateLimit(fmt.Errorf("get conversation: %w", err))
 	}
 	participantID, sim := selfParticipant(conversation)
 	tmpID := "ditto_" + uuid.NewString()
@@ -525,7 +1276,7 @@ func (s *libGMSession) Send(ctx context.Context, threadID, text string) (rawMess
 	}
 	response, err := s.client.SendMessage(ctx, payload)
 	if err != nil {
-		return rawMessage{}, err
+		return rawMessage{}, classifyRateLimit(err)
 	}
 	if response.GetStatus() != gmproto.SendMessageResponse_SUCCESS {
 		return rawMessage{}, fmt.Errorf("phone rejected send with status %s", response.GetStatus().String())

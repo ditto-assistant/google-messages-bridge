@@ -108,10 +108,7 @@ func classifyRateLimit(err error) error {
 		return &rateLimitError{RetryAfter: retryAfter, Err: err}
 	}
 	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "resource_exhausted") ||
-		strings.Contains(lower, "too many requests") ||
-		strings.Contains(lower, "http 429") ||
-		strings.Contains(lower, "status 429") {
+	if strings.Contains(lower, "resource_exhausted") {
 		return &rateLimitError{RetryAfter: defaultRateLimitRetry, Err: err}
 	}
 	return err
@@ -730,6 +727,22 @@ func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCur
 		}
 	}
 	sortRawMessages(messages)
+	if len(messages) > limit {
+		messages = messages[len(messages)-limit:]
+	}
+	if len(peekedLive) > 0 {
+		deliveredIDs := make(map[string]struct{}, len(messages))
+		for _, msg := range messages {
+			deliveredIDs[msg.MessageID] = struct{}{}
+		}
+		deliveredLive := make([]rawMessage, 0, len(peekedLive))
+		for _, msg := range peekedLive {
+			if _, delivered := deliveredIDs[msg.MessageID]; delivered {
+				deliveredLive = append(deliveredLive, msg)
+			}
+		}
+		peekedLive = deliveredLive
+	}
 
 	nextCursor, hasMore, err := encodeMessageCursor(response.GetCursor())
 	if err != nil {
@@ -765,7 +778,9 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		liveMsgs, liveThreads := s.peekLiveEvents(limit, "")
 		threads = mergeThreads(threads, liveThreads)
 		if cursor.Version == 0 {
-			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: nowMicros}
+			// Leave AfterMicros unset so a subsequent default-mode sync can still
+			// select its intended history window or supplied since value.
+			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive}
 		}
 		s.ackLiveEvents(liveMsgs, liveThreads)
 		s.logger.Info().
@@ -799,59 +814,100 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 
 		messages := make([]rawMessage, 0, min(limit, max(len(liveMsgs), 32)))
 		seen := make(map[string]struct{}, limit)
+		deliveredLive := make([]rawMessage, 0, len(liveMsgs))
+		allChecked := true
 		for _, msg := range liveMsgs {
 			if len(messages) >= limit {
+				allChecked = false
 				break
 			}
 			if _, dup := seen[msg.MessageID]; dup {
+				deliveredLive = append(deliveredLive, msg)
 				continue
 			}
 			seen[msg.MessageID] = struct{}{}
 			messages = append(messages, msg)
+			deliveredLive = append(deliveredLive, msg)
 		}
 
 		protocolCalls := 0
-		allChecked := true
 		for _, conversation := range conversations {
 			if conversation.GetLastMessageTimestamp() < sinceMicros {
 				continue
 			}
-			if len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
-				allChecked = false
-				break
-			}
 			cid := conversation.GetConversationID()
-			count := int64(min(messagePageSize, limit-len(messages)))
-			response, err := s.client.FetchMessages(ctx, cid, count, nil)
-			if err != nil {
-				return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", cid, err))
-			}
-			protocolCalls++
-			for _, message := range response.GetMessages() {
-				if message.GetTimestamp() < sinceMicros {
-					continue
-				}
-				normalized, ok := normalizeMessage(message, conversation, archivedByID[cid])
-				if !ok {
-					continue
-				}
-				if _, dup := seen[normalized.MessageID]; dup {
-					continue
-				}
-				seen[normalized.MessageID] = struct{}{}
-				messages = append(messages, normalized)
-				if len(messages) == limit {
+			var pageCursor *gmproto.Cursor
+			prevEncodedCursor := ""
+			for {
+				if len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
+					allChecked = false
 					break
 				}
+				count := int64(min(messagePageSize, limit-len(messages)))
+				response, err := s.client.FetchMessages(ctx, cid, count, pageCursor)
+				if err != nil {
+					return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", cid, err))
+				}
+				protocolCalls++
+				rawPage := response.GetMessages()
+				oldestPageTS := int64(0)
+				hitLimitMidPage := false
+				for i, message := range rawPage {
+					ts := message.GetTimestamp()
+					if ts > 0 && (oldestPageTS == 0 || ts < oldestPageTS) {
+						oldestPageTS = ts
+					}
+					if ts < sinceMicros {
+						continue
+					}
+					normalized, ok := normalizeMessage(message, conversation, archivedByID[cid])
+					if !ok {
+						continue
+					}
+					if _, dup := seen[normalized.MessageID]; dup {
+						continue
+					}
+					seen[normalized.MessageID] = struct{}{}
+					messages = append(messages, normalized)
+					if len(messages) == limit {
+						for _, rem := range rawPage[i+1:] {
+							if rem.GetTimestamp() >= sinceMicros {
+								hitLimitMidPage = true
+								break
+							}
+						}
+						break
+					}
+				}
+				if hitLimitMidPage {
+					allChecked = false
+					break
+				}
+				nextPageCursor := response.GetCursor()
+				nextEncodedCursor, pageHasMore, _ := encodeMessageCursor(nextPageCursor)
+				if !pageHasMore || len(rawPage) == 0 || (oldestPageTS > 0 && oldestPageTS < sinceMicros) {
+					if len(rawPage) > 0 && oldestPageTS >= sinceMicros && int64(len(rawPage)) >= count && len(messages) == limit {
+						allChecked = false
+					}
+					break
+				}
+				if nextEncodedCursor != "" && nextEncodedCursor == prevEncodedCursor {
+					break
+				}
+				prevEncodedCursor = nextEncodedCursor
+				pageCursor = nextPageCursor
+			}
+			if !allChecked {
+				break
 			}
 		}
 		sortRawMessages(messages)
-		if allChecked {
+		if allChecked && cursor.Phase != cursorPhaseBatch {
 			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: nowMicros}
 		} else if cursor.Version == 0 {
 			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: sinceMicros}
 		}
-		s.ackLiveEvents(liveMsgs, liveThreads)
+		s.ackLiveEvents(deliveredLive, liveThreads)
 		s.logger.Info().
 			Int("listed_conversations", len(conversations)).
 			Int("dropped_spam_conversations", droppedSpam).

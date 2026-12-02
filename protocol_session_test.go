@@ -604,13 +604,26 @@ func TestFetchThreadMessagesCapsMergedLiveEventsToLimit(t *testing.T) {
 	if len(msgs) != 2 {
 		t.Fatalf("len(msgs) = %d, want 2 (capped to requested limit)", len(msgs))
 	}
-	if msgs[0].MessageID != "m-rpc-2" || msgs[1].MessageID != "m-live-new" {
-		t.Fatalf("msgs = [%s, %s], want [m-rpc-2, m-live-new]", msgs[0].MessageID, msgs[1].MessageID)
+	// Full RPC page must be kept intact (never evicted past nextCursor); live events remain buffered.
+	if msgs[0].MessageID != "m-rpc-1" || msgs[1].MessageID != "m-rpc-2" {
+		t.Fatalf("msgs = [%s, %s], want [m-rpc-1, m-rpc-2]", msgs[0].MessageID, msgs[1].MessageID)
 	}
-	// Capped-out m-live-old must remain buffered while delivered m-live-new was acked.
 	remaining, _ := sess.peekLiveEvents(10, "conv-1")
-	if len(remaining) != 1 || remaining[0].MessageID != "m-live-old" {
-		t.Fatalf("remaining buffered live events = %+v, want only m-live-old", remaining)
+	if len(remaining) != 2 {
+		t.Fatalf("remaining buffered live events = %d, want both unreturned live events preserved", len(remaining))
+	}
+
+	// With remaining capacity (limit=3), one live event fills the free slot and is acked while the other stays buffered.
+	msgs3, _, _, _, err := sess.FetchThreadMessages(context.Background(), "conv-1", "", 3)
+	if err != nil {
+		t.Fatalf("FetchThreadMessages(limit=3) failed: %v", err)
+	}
+	if len(msgs3) != 3 {
+		t.Fatalf("len(msgs3) = %d, want 3", len(msgs3))
+	}
+	remainingAfter3, _ := sess.peekLiveEvents(10, "conv-1")
+	if len(remainingAfter3) != 1 {
+		t.Fatalf("remainingAfter3 = %d, want 1 live event still buffered", len(remainingAfter3))
 	}
 }
 
@@ -703,7 +716,7 @@ func TestLiveSyncPreservesBatchCursorAndPagesWithinWindow(t *testing.T) {
 	}
 	sess := &libGMSession{client: client, logger: zerolog.Nop()}
 
-	// 1. Live sync with limit=50 stops before draining page2 and MUST NOT advance AfterMicros past anchor.
+	// 1. Live sync with limit=50 stops before draining page2, saves pagination progress, and resumes on the next tick.
 	startCursor := syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: anchor.UnixMicro()}
 	msgs50, _, cur50, err := sess.Sync(context.Background(), startCursor, nil, 50, syncModeLive)
 	if err != nil {
@@ -714,6 +727,20 @@ func TestLiveSyncPreservesBatchCursorAndPagesWithinWindow(t *testing.T) {
 	}
 	if cur50.AfterMicros != startCursor.AfterMicros {
 		t.Fatalf("AfterMicros advanced from %d to %d despite unfetched messages in window", startCursor.AfterMicros, cur50.AfterMicros)
+	}
+	if cur50.MessageCursor == "" || len(cur50.ConversationIDs) != 1 {
+		t.Fatalf("expected live resume progress saved in cursor, got %+v", cur50)
+	}
+	// Resuming with cur50 drains the remaining page and clears resume state while advancing AfterMicros.
+	msgsRest, _, curDone, err := sess.Sync(context.Background(), cur50, nil, 50, syncModeLive)
+	if err != nil {
+		t.Fatalf("resumed live Sync failed: %v", err)
+	}
+	if len(msgsRest) == 0 {
+		t.Fatalf("expected remaining messages from resumed live cursor")
+	}
+	if curDone.AfterMicros <= startCursor.AfterMicros || len(curDone.ConversationIDs) != 0 {
+		t.Fatalf("expected resumed live sync to finish and advance AfterMicros, got %+v", curDone)
 	}
 
 	// 2. Live sync with limit=100 pages through both pages, returning all 60 messages and advancing AfterMicros.

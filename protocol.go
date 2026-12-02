@@ -714,35 +714,25 @@ func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCur
 		messages = append(messages, normalized)
 	}
 	// When loading the latest page (no cursor), merge any live long-poll messages
-	// buffered for this thread so newly arriving messages appear immediately.
-	var peekedLive []rawMessage
-	if rawCursor == "" {
-		peekedLive, _ = s.peekLiveEvents(limit, threadID)
+	// buffered for this thread up to remaining page capacity so newly arriving
+	// messages appear immediately without evicting older RPC messages past nextCursor.
+	var deliveredLive []rawMessage
+	if rawCursor == "" && len(messages) < limit {
+		peekedLive, _ := s.peekLiveEvents(limit-len(messages), threadID)
 		for _, msg := range peekedLive {
 			if _, dup := seen[msg.MessageID]; dup {
+				deliveredLive = append(deliveredLive, msg)
 				continue
+			}
+			if len(messages) >= limit {
+				break
 			}
 			seen[msg.MessageID] = struct{}{}
 			messages = append(messages, msg)
+			deliveredLive = append(deliveredLive, msg)
 		}
 	}
 	sortRawMessages(messages)
-	if len(messages) > limit {
-		messages = messages[len(messages)-limit:]
-	}
-	if len(peekedLive) > 0 {
-		deliveredIDs := make(map[string]struct{}, len(messages))
-		for _, msg := range messages {
-			deliveredIDs[msg.MessageID] = struct{}{}
-		}
-		deliveredLive := make([]rawMessage, 0, len(peekedLive))
-		for _, msg := range peekedLive {
-			if _, delivered := deliveredIDs[msg.MessageID]; delivered {
-				deliveredLive = append(deliveredLive, msg)
-			}
-		}
-		peekedLive = deliveredLive
-	}
 
 	nextCursor, hasMore, err := encodeMessageCursor(response.GetCursor())
 	if err != nil {
@@ -752,7 +742,7 @@ func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCur
 		nextCursor = ""
 		hasMore = false
 	}
-	s.ackLiveEvents(peekedLive, nil)
+	s.ackLiveEvents(deliveredLive, nil)
 	var threadPtr *conversationThread
 	if thread, ok := normalizeConversation(conv, archived); ok {
 		threadPtr = &thread
@@ -806,10 +796,33 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		threads = mergeThreads(threads, liveThreads)
 
 		sinceMicros := nowMicros - liveOverlap.Microseconds()
-		if cursor.Phase == cursorPhaseLive && cursor.AfterMicros > 0 {
-			sinceMicros = cursor.AfterMicros - liveOverlap.Microseconds()
-		} else if since != nil {
-			sinceMicros = since.UTC().UnixMicro()
+		highWaterMicros := nowMicros
+		var queue []string
+		convIdx := 0
+		resumeMsgCursor := ""
+		if cursor.Phase == cursorPhaseLive && len(cursor.ConversationIDs) > 0 && cursor.SinceMicros > 0 {
+			sinceMicros = cursor.SinceMicros
+			if cursor.HighWaterMicros > 0 {
+				highWaterMicros = cursor.HighWaterMicros
+			}
+			queue = cursor.ConversationIDs
+			convIdx = max(0, min(cursor.ConversationIndex, len(queue)))
+			resumeMsgCursor = cursor.MessageCursor
+		} else {
+			if cursor.Phase == cursorPhaseLive && cursor.AfterMicros > 0 {
+				sinceMicros = cursor.AfterMicros - liveOverlap.Microseconds()
+			} else if since != nil {
+				sinceMicros = since.UTC().UnixMicro()
+			}
+			for _, conversation := range conversations {
+				if conversation.GetLastMessageTimestamp() < sinceMicros {
+					continue
+				}
+				if len(queue) >= maxCursorConversationIDs {
+					break
+				}
+				queue = append(queue, conversation.GetConversationID())
+			}
 		}
 
 		messages := make([]rawMessage, 0, min(limit, max(len(liveMsgs), 32)))
@@ -831,16 +844,28 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		}
 
 		protocolCalls := 0
-		for _, conversation := range conversations {
-			if conversation.GetLastMessageTimestamp() < sinceMicros {
+		for convIdx < len(queue) {
+			cid := queue[convIdx]
+			conversation, ok := byID[cid]
+			if !ok {
+				convIdx++
+				resumeMsgCursor = ""
 				continue
 			}
-			cid := conversation.GetConversationID()
 			var pageCursor *gmproto.Cursor
-			prevEncodedCursor := ""
+			prevEncodedCursor := resumeMsgCursor
+			if resumeMsgCursor != "" {
+				decoded, decErr := decodeMessageCursor(resumeMsgCursor)
+				if decErr != nil {
+					prevEncodedCursor = ""
+				} else {
+					pageCursor = decoded
+				}
+			}
 			for {
 				if len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
 					allChecked = false
+					resumeMsgCursor = prevEncodedCursor
 					break
 				}
 				count := int64(min(messagePageSize, limit-len(messages)))
@@ -881,13 +906,20 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 				}
 				if hitLimitMidPage {
 					allChecked = false
+					resumeMsgCursor = prevEncodedCursor
 					break
 				}
 				nextPageCursor := response.GetCursor()
-				nextEncodedCursor, pageHasMore, _ := encodeMessageCursor(nextPageCursor)
+				nextEncodedCursor, pageHasMore, encodeErr := encodeMessageCursor(nextPageCursor)
+				if encodeErr != nil {
+					allChecked = false
+					resumeMsgCursor = prevEncodedCursor
+					break
+				}
 				if !pageHasMore || len(rawPage) == 0 || (oldestPageTS > 0 && oldestPageTS < sinceMicros) {
 					if len(rawPage) > 0 && oldestPageTS >= sinceMicros && int64(len(rawPage)) >= count && len(messages) == limit {
 						allChecked = false
+						resumeMsgCursor = prevEncodedCursor
 					}
 					break
 				}
@@ -900,12 +932,29 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			if !allChecked {
 				break
 			}
+			convIdx++
+			resumeMsgCursor = ""
 		}
 		sortRawMessages(messages)
-		if allChecked && cursor.Phase != cursorPhaseBatch {
-			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: nowMicros}
-		} else if cursor.Version == 0 {
-			cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: sinceMicros}
+		if cursor.Phase != cursorPhaseBatch {
+			if allChecked {
+				cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: highWaterMicros}
+			} else {
+				after := cursor.AfterMicros
+				if cursor.Version == 0 {
+					after = sinceMicros
+				}
+				cursor = syncCursor{
+					Version:           cursorVersion,
+					Phase:             cursorPhaseLive,
+					AfterMicros:       after,
+					SinceMicros:       sinceMicros,
+					HighWaterMicros:   highWaterMicros,
+					ConversationIDs:   queue,
+					ConversationIndex: convIdx,
+					MessageCursor:     resumeMsgCursor,
+				}
+			}
 		}
 		s.ackLiveEvents(deliveredLive, liveThreads)
 		s.logger.Info().

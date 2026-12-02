@@ -673,23 +673,17 @@ func TestCatalogSyncLeavesAfterMicrosUnsetForInitialBackfill(t *testing.T) {
 func TestLiveSyncPreservesBatchCursorAndPagesWithinWindow(t *testing.T) {
 	now := time.Now().UTC()
 	anchor := now.Add(-10 * time.Minute)
-	// Build 60 messages newer than anchor across two 30-message pages.
-	page1 := make([]*gmproto.Message, 0, 30)
-	page2 := make([]*gmproto.Message, 0, 30)
-	for i := 0; i < 60; i++ {
-		msg := &gmproto.Message{
+	// Build 60 messages newer than anchor across three 20-message pages (newest first).
+	allMsgs := make([]*gmproto.Message, 0, 60)
+	for i := 59; i >= 0; i-- {
+		allMsgs = append(allMsgs, &gmproto.Message{
 			MessageID:      fmt.Sprintf("m-%02d", i),
 			ConversationID: "conv-busy",
 			Timestamp:      anchor.Add(time.Duration(i+1) * time.Second).UnixMicro(),
 			MessageInfo: []*gmproto.MessageInfo{{
 				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: fmt.Sprintf("Msg %d", i)}},
 			}},
-		}
-		if i >= 30 {
-			page1 = append(page1, msg)
-		} else {
-			page2 = append(page2, msg)
-		}
+		})
 	}
 
 	client := &fakeGMSyncClient{
@@ -701,22 +695,28 @@ func TestLiveSyncPreservesBatchCursorAndPagesWithinWindow(t *testing.T) {
 				LastMessageTimestamp: now.UnixMicro(),
 			}},
 		},
-		fetchFn: func(id string, _ int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
-			if cursor == nil {
-				return &gmproto.ListMessagesResponse{
-					Messages: page1,
-					Cursor:   &gmproto.Cursor{LastItemID: "page-2"},
-				}, nil
+		fetchFn: func(_ string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			offset := 0
+			if cursor != nil {
+				_, _ = fmt.Sscanf(cursor.GetLastItemID(), "offset-%d", &offset)
+			}
+			end := offset + min(int(count), 30)
+			if end > len(allMsgs) {
+				end = len(allMsgs)
+			}
+			var next *gmproto.Cursor
+			if end < len(allMsgs) {
+				next = &gmproto.Cursor{LastItemID: fmt.Sprintf("offset-%d", end)}
 			}
 			return &gmproto.ListMessagesResponse{
-				Messages: page2,
-				Cursor:   nil,
+				Messages: allMsgs[offset:end],
+				Cursor:   next,
 			}, nil
 		},
 	}
 	sess := &libGMSession{client: client, logger: zerolog.Nop()}
 
-	// 1. Live sync with limit=50 stops before draining page2, saves pagination progress, and resumes on the next tick.
+	// 1. Live sync with limit=50 stops before draining the final 10 messages, saves exact next cursor, and resumes with zero replay.
 	startCursor := syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: anchor.UnixMicro()}
 	msgs50, _, cur50, err := sess.Sync(context.Background(), startCursor, nil, 50, syncModeLive)
 	if err != nil {
@@ -731,16 +731,23 @@ func TestLiveSyncPreservesBatchCursorAndPagesWithinWindow(t *testing.T) {
 	if cur50.MessageCursor == "" || len(cur50.ConversationIDs) != 1 {
 		t.Fatalf("expected live resume progress saved in cursor, got %+v", cur50)
 	}
-	// Resuming with cur50 drains the remaining page and clears resume state while advancing AfterMicros.
+	// Resuming with cur50 drains the exact remaining 10 messages (zero duplicates) and advances AfterMicros.
 	msgsRest, _, curDone, err := sess.Sync(context.Background(), cur50, nil, 50, syncModeLive)
 	if err != nil {
 		t.Fatalf("resumed live Sync failed: %v", err)
 	}
-	if len(msgsRest) == 0 {
-		t.Fatalf("expected remaining messages from resumed live cursor")
+	if len(msgsRest) != 10 {
+		t.Fatalf("len(msgsRest) = %d, want exact remaining 10 messages without replay", len(msgsRest))
 	}
 	if curDone.AfterMicros <= startCursor.AfterMicros || len(curDone.ConversationIDs) != 0 {
 		t.Fatalf("expected resumed live sync to finish and advance AfterMicros, got %+v", curDone)
+	}
+
+	// 1b. Invalid live MessageCursor must return an error instead of silently restarting.
+	badCursor := cur50
+	badCursor.MessageCursor = "!!!not-valid-base64!!!"
+	if _, _, _, err := sess.Sync(context.Background(), badCursor, nil, 50, syncModeLive); err == nil {
+		t.Fatalf("expected error on invalid resumed live MessageCursor")
 	}
 
 	// 2. Live sync with limit=100 pages through both pages, returning all 60 messages and advancing AfterMicros.

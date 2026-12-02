@@ -814,13 +814,29 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			} else if since != nil {
 				sinceMicros = since.UTC().UnixMicro()
 			}
+			eligible := make([]*gmproto.Conversation, 0, len(conversations))
 			for _, conversation := range conversations {
 				if conversation.GetLastMessageTimestamp() < sinceMicros {
 					continue
 				}
-				if len(queue) >= maxCursorConversationIDs {
-					break
+				eligible = append(eligible, conversation)
+			}
+			// Sort oldest-first within the live window so if more than
+			// maxCursorConversationIDs conversations are eligible, clamping
+			// highWaterMicros to the earliest omitted conversation guarantees
+			// the next tick picks up the remaining newer ones without skips.
+			sort.SliceStable(eligible, func(i, j int) bool {
+				return eligible[i].GetLastMessageTimestamp() < eligible[j].GetLastMessageTimestamp()
+			})
+			if len(eligible) > maxCursorConversationIDs {
+				omittedTS := eligible[maxCursorConversationIDs].GetLastMessageTimestamp()
+				if omittedTS > 0 && omittedTS < highWaterMicros {
+					highWaterMicros = omittedTS
 				}
+				eligible = eligible[:maxCursorConversationIDs]
+			}
+			queue = make([]string, 0, len(eligible))
+			for _, conversation := range eligible {
 				queue = append(queue, conversation.GetConversationID())
 			}
 		}
@@ -848,19 +864,31 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			cid := queue[convIdx]
 			conversation, ok := byID[cid]
 			if !ok {
-				convIdx++
-				resumeMsgCursor = ""
-				continue
+				if protocolCalls >= maxLiveProtocolCalls {
+					allChecked = false
+					break
+				}
+				fetchedConv, getErr := s.client.GetConversation(ctx, cid)
+				if getErr != nil {
+					return nil, threads, cursor, classifyRateLimit(fmt.Errorf("get conversation %s: %w", cid, getErr))
+				}
+				protocolCalls++
+				if fetchedConv == nil || isSpamOrDeletedConversation(fetchedConv) {
+					convIdx++
+					resumeMsgCursor = ""
+					continue
+				}
+				conversation = fetchedConv
+				archivedByID[cid] = isArchivedConversation(fetchedConv, gmproto.ListConversationsRequest_UNKNOWN)
 			}
 			var pageCursor *gmproto.Cursor
 			prevEncodedCursor := resumeMsgCursor
 			if resumeMsgCursor != "" {
 				decoded, decErr := decodeMessageCursor(resumeMsgCursor)
 				if decErr != nil {
-					prevEncodedCursor = ""
-				} else {
-					pageCursor = decoded
+					return nil, threads, cursor, decErr
 				}
+				pageCursor = decoded
 			}
 			for {
 				if len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
@@ -917,10 +945,6 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 					break
 				}
 				if !pageHasMore || len(rawPage) == 0 || (oldestPageTS > 0 && oldestPageTS < sinceMicros) {
-					if len(rawPage) > 0 && oldestPageTS >= sinceMicros && int64(len(rawPage)) >= count && len(messages) == limit {
-						allChecked = false
-						resumeMsgCursor = prevEncodedCursor
-					}
 					break
 				}
 				if nextEncodedCursor != "" && nextEncodedCursor == prevEncodedCursor {
@@ -944,16 +968,33 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 				if cursor.Version == 0 {
 					after = sinceMicros
 				}
-				cursor = syncCursor{
+				remaining := queue[convIdx:]
+				candidate := syncCursor{
 					Version:           cursorVersion,
 					Phase:             cursorPhaseLive,
 					AfterMicros:       after,
 					SinceMicros:       sinceMicros,
 					HighWaterMicros:   highWaterMicros,
-					ConversationIDs:   queue,
-					ConversationIndex: convIdx,
+					ConversationIDs:   remaining,
+					ConversationIndex: 0,
 					MessageCursor:     resumeMsgCursor,
 				}
+				// Ensure the serialized live resume cursor stays within maxCursorBytes.
+				// If trimming is required, clamp HighWaterMicros to the earliest trimmed
+				// conversation so nothing trimmed is skipped on the following tick.
+				for len(candidate.ConversationIDs) > 1 {
+					if _, encErr := encodeCursor(candidate); encErr == nil {
+						break
+					}
+					droppedID := candidate.ConversationIDs[len(candidate.ConversationIDs)-1]
+					if droppedConv := byID[droppedID]; droppedConv != nil {
+						if ts := droppedConv.GetLastMessageTimestamp(); ts > 0 && ts < candidate.HighWaterMicros {
+							candidate.HighWaterMicros = ts
+						}
+					}
+					candidate.ConversationIDs = candidate.ConversationIDs[:len(candidate.ConversationIDs)-1]
+				}
+				cursor = candidate
 			}
 		}
 		s.ackLiveEvents(deliveredLive, liveThreads)

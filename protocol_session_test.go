@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -57,16 +58,20 @@ func TestPairedDeviceNameIsDitto(t *testing.T) {
 }
 
 type fakeGMSyncClient struct {
-	byFolder    map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation
-	byID        map[string]*gmproto.Conversation
-	getErr      map[string]error
-	messages    map[string][]*gmproto.Message
-	fetchedIDs  []string
-	sendStatus  gmproto.SendMessageResponse_Status
-	getCalls    []string
+	byFolder     map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation
+	byID         map[string]*gmproto.Conversation
+	getErr       map[string]error
+	fetchErr     map[string]error
+	messages     map[string][]*gmproto.Message
+	cursors      map[string]*gmproto.Cursor
+	fetchedIDs   []string
+	listedFolders []gmproto.ListConversationsRequest_Folder
+	sendStatus   gmproto.SendMessageResponse_Status
+	getCalls     []string
 }
 
 func (f *fakeGMSyncClient) ListConversations(_ context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	f.listedFolders = append(f.listedFolders, req.GetFolder())
 	return &gmproto.ListConversationsResponse{Conversations: f.byFolder[req.GetFolder()]}, nil
 }
 
@@ -80,7 +85,10 @@ func (f *fakeGMSyncClient) GetConversation(_ context.Context, id string) (*gmpro
 
 func (f *fakeGMSyncClient) FetchMessages(_ context.Context, id string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
 	f.fetchedIDs = append(f.fetchedIDs, id)
-	return &gmproto.ListMessagesResponse{Messages: f.messages[id]}, nil
+	if err := f.fetchErr[id]; err != nil {
+		return nil, err
+	}
+	return &gmproto.ListMessagesResponse{Messages: f.messages[id], Cursor: f.cursors[id]}, nil
 }
 
 func (f *fakeGMSyncClient) SendMessage(_ context.Context, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
@@ -133,7 +141,7 @@ func TestSyncRechecksMissingCursorConversationAndSkipsSpamOrDeleted(t *testing.T
 		ConversationIDs: []string{"conv-moved-to-spam", "conv-active"},
 	}
 
-	msgs, _, _, err := sess.Sync(context.Background(), cursor, nil, 50)
+	msgs, _, _, err := sess.Sync(context.Background(), cursor, nil, 50, syncModeDefault)
 	if err != nil {
 		t.Fatalf("Sync failed: %v", err)
 	}
@@ -153,7 +161,7 @@ func TestSyncRechecksMissingCursorConversationAndSkipsSpamOrDeleted(t *testing.T
 	// If GetConversation fails for a missing cursor conversation, Sync must return an error instead of fetching without status.
 	client.getErr = map[string]error{"conv-moved-to-spam": errors.New("lookup failed")}
 	client.fetchedIDs = nil
-	if _, _, _, err := sess.Sync(context.Background(), cursor, nil, 50); err == nil {
+	if _, _, _, err := sess.Sync(context.Background(), cursor, nil, 50, syncModeDefault); err == nil {
 		t.Fatal("expected error when GetConversation fails for missing cursor conversation")
 	}
 	if len(client.fetchedIDs) != 0 {
@@ -185,7 +193,7 @@ func TestSyncMissingCursorRechecksRespectProtocolCallBudget(t *testing.T) {
 		ConversationIDs: ids,
 	}
 
-	_, _, nextCursor, err := sess.Sync(context.Background(), cursor, nil, 50)
+	_, _, nextCursor, err := sess.Sync(context.Background(), cursor, nil, 50, syncModeDefault)
 	if err != nil {
 		t.Fatalf("Sync failed: %v", err)
 	}
@@ -237,7 +245,7 @@ func TestSyncPreservesArchiveFolderStateAcrossCursorFallback(t *testing.T) {
 	}
 	sess := &libGMSession{client: client, logger: zerolog.Nop()}
 	since := now.Add(-time.Hour)
-	_, _, savedCursor, err := sess.Sync(context.Background(), syncCursor{}, &since, 1)
+	_, _, savedCursor, err := sess.Sync(context.Background(), syncCursor{}, &since, 1, syncModeDefault)
 	if err != nil {
 		t.Fatalf("first Sync failed: %v", err)
 	}
@@ -255,7 +263,7 @@ func TestSyncPreservesArchiveFolderStateAcrossCursorFallback(t *testing.T) {
 			LastMessageTimestamp: now.UnixMicro(),
 		},
 	}
-	msgs, _, _, err := sess.Sync(context.Background(), savedCursor, nil, 10)
+	msgs, _, _, err := sess.Sync(context.Background(), savedCursor, nil, 10, syncModeDefault)
 	if err != nil {
 		t.Fatalf("second Sync failed: %v", err)
 	}
@@ -294,7 +302,7 @@ func TestListConversationsPreservesArchivedStateForPaddedIDs(t *testing.T) {
 	}
 	sess := &libGMSession{client: client, logger: zerolog.Nop()}
 	since := now.Add(-2 * time.Hour)
-	msgs, threads, _, err := sess.Sync(context.Background(), syncCursor{}, &since, 50)
+	msgs, threads, _, err := sess.Sync(context.Background(), syncCursor{}, &since, 50, syncModeDefault)
 	if err != nil {
 		t.Fatalf("Sync failed: %v", err)
 	}
@@ -337,5 +345,195 @@ func TestSendSetsThreadArchivedForArchivedConversation(t *testing.T) {
 				t.Fatalf("ThreadArchived = %v, want %v", msg.ThreadArchived, tc.archived)
 			}
 		})
+	}
+}
+
+func TestStrategicCatalogSyncAndOnDemandThreadFetch(t *testing.T) {
+	now := time.Now().UTC()
+	oldTS := now.Add(-120 * 24 * time.Hour)
+	client := &fakeGMSyncClient{
+		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {
+				{
+					ConversationID:       "conv-recent",
+					Name:                 "Recent Friend",
+					Status:               gmproto.ConversationStatus_ACTIVE,
+					LastMessageTimestamp: now.UnixMicro(),
+				},
+				{
+					ConversationID:       "conv-old",
+					Name:                 "Old Contact",
+					Status:               gmproto.ConversationStatus_ACTIVE,
+					LastMessageTimestamp: oldTS.UnixMicro(),
+				},
+			},
+		},
+		messages: map[string][]*gmproto.Message{
+			"conv-old": {{
+				MessageID:      "m-old-1",
+				ConversationID: "conv-old",
+				Timestamp:      oldTS.UnixMicro(),
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Long ago"}},
+				}},
+			}},
+		},
+		cursors: map[string]*gmproto.Cursor{
+			"conv-old": {LastItemID: "m-old-1"},
+		},
+	}
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+
+	// 1. Catalog mode returns all contacts/threads with zero FetchMessages calls.
+	msgs, threads, cur, err := sess.Sync(context.Background(), syncCursor{}, nil, 50, syncModeCatalog)
+	if err != nil {
+		t.Fatalf("catalog Sync failed: %v", err)
+	}
+	if len(threads) != 2 {
+		t.Fatalf("threads = %d, want 2", len(threads))
+	}
+	if len(client.fetchedIDs) != 0 {
+		t.Fatalf("catalog Sync called FetchMessages on %v, want none", client.fetchedIDs)
+	}
+	if len(msgs) != 0 || cur.Phase != cursorPhaseLive {
+		t.Fatalf("msgs=%d phase=%q, want 0 and live", len(msgs), cur.Phase)
+	}
+
+	// 2. On-demand FetchThreadMessages for an old conversation returns messages
+	// beyond the 30-day window and uses the cached conversation (0 GetConversation calls).
+	threadMsgs, threadMeta, nextCur, hasMore, err := sess.FetchThreadMessages(context.Background(), "conv-old", "", 50)
+	if err != nil {
+		t.Fatalf("FetchThreadMessages failed: %v", err)
+	}
+	if len(client.getCalls) != 0 {
+		t.Fatalf("expected cached conversation, got GetConversation calls %v", client.getCalls)
+	}
+	if len(threadMsgs) != 1 || threadMsgs[0].MessageID != "m-old-1" {
+		t.Fatalf("threadMsgs = %+v, want m-old-1", threadMsgs)
+	}
+	if threadMeta == nil || threadMeta.ThreadName != "Old Contact" {
+		t.Fatalf("threadMeta = %+v", threadMeta)
+	}
+	if !hasMore || nextCur == "" {
+		t.Fatalf("hasMore=%v nextCur=%q, want pagination cursor", hasMore, nextCur)
+	}
+}
+
+func TestInitialDefaultSyncSkipsAncientThreadsFromBackfillQueue(t *testing.T) {
+	now := time.Now().UTC()
+	client := &fakeGMSyncClient{
+		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {
+				{
+					ConversationID:       "conv-recent",
+					Name:                 "Recent",
+					Status:               gmproto.ConversationStatus_ACTIVE,
+					LastMessageTimestamp: now.UnixMicro(),
+				},
+				{
+					ConversationID:       "conv-ancient",
+					Name:                 "Ancient",
+					Status:               gmproto.ConversationStatus_ACTIVE,
+					LastMessageTimestamp: now.Add(-90 * 24 * time.Hour).UnixMicro(),
+				},
+			},
+		},
+		messages: map[string][]*gmproto.Message{
+			"conv-recent": {{
+				MessageID:      "m-1",
+				ConversationID: "conv-recent",
+				Timestamp:      now.UnixMicro(),
+				MessageInfo: []*gmproto.MessageInfo{{
+					Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Recent"}},
+				}},
+			}},
+		},
+	}
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	msgs, threads, _, err := sess.Sync(context.Background(), syncCursor{}, nil, 50, syncModeDefault)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if len(threads) != 2 {
+		t.Fatalf("threads = %d, want both in catalog", len(threads))
+	}
+	if len(client.fetchedIDs) != 1 || client.fetchedIDs[0] != "conv-recent" {
+		t.Fatalf("fetchedIDs = %v, want only [conv-recent]", client.fetchedIDs)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("msgs = %d, want 1", len(msgs))
+	}
+}
+
+func TestLiveEventBufferSurvivesFailedSyncAndDrainsOnSuccess(t *testing.T) {
+	now := time.Now().UTC()
+	client := &fakeGMSyncClient{
+		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {{
+				ConversationID:       "conv-1",
+				Name:                 "Alex",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}},
+		},
+		fetchErr: map[string]error{
+			"conv-1": events.HTTPError{
+				Action: "fetch",
+				Resp: &http.Response{
+					StatusCode: http.StatusTooManyRequests,
+					Header:     http.Header{"Retry-After": []string{"45"}},
+				},
+			},
+		},
+	}
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	sess.handleLiveEvent(&gmproto.Conversation{
+		ConversationID:       "conv-1",
+		Name:                 "Alex",
+		Status:               gmproto.ConversationStatus_ACTIVE,
+		LastMessageTimestamp: now.UnixMicro(),
+	})
+	sess.handleLiveEvent(&libgm.WrappedMessage{
+		Message: &gmproto.Message{
+			MessageID:      "m-live-1",
+			ConversationID: "conv-1",
+			Timestamp:      now.UnixMicro(),
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Live push!"}},
+			}},
+		},
+	})
+	// Old replayed events must be ignored.
+	sess.handleLiveEvent(&libgm.WrappedMessage{
+		IsOld: true,
+		Message: &gmproto.Message{
+			MessageID:      "m-old-ignored",
+			ConversationID: "conv-1",
+			Timestamp:      now.Add(-time.Hour).UnixMicro(),
+			MessageInfo: []*gmproto.MessageInfo{{
+				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Old"}},
+			}},
+		},
+	})
+
+	// Live sync hits 429 on FetchMessages -> returns rateLimitError and keeps live buffer intact.
+	_, _, _, err := sess.Sync(context.Background(), syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: now.Add(-time.Minute).UnixMicro()}, nil, 50, syncModeLive)
+	var rlErr *rateLimitError
+	if !errors.As(err, &rlErr) || rlErr.RetryAfter != 45*time.Second {
+		t.Fatalf("expected 45s rateLimitError, got %v", err)
+	}
+	// Live mode only queried INBOX, not ARCHIVE.
+	if len(client.listedFolders) != 1 || client.listedFolders[0] != gmproto.ListConversationsRequest_INBOX {
+		t.Fatalf("live mode listed folders %v, want INBOX only", client.listedFolders)
+	}
+
+	// Clear error -> subsequent live sync delivers the preserved live push message.
+	delete(client.fetchErr, "conv-1")
+	msgs, _, _, err := sess.Sync(context.Background(), syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: now.Add(-time.Minute).UnixMicro()}, nil, 50, syncModeLive)
+	if err != nil {
+		t.Fatalf("recovery live Sync failed: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "m-live-1" {
+		t.Fatalf("msgs = %+v, want preserved live push m-live-1", msgs)
 	}
 }

@@ -58,10 +58,31 @@ func (p *fakePairing) Wait(context.Context) (string, string, error) {
 }
 func (*fakePairing) Close() {}
 
-type fakeSession struct{}
+type fakeSession struct {
+	lastSyncMode string
+	syncErr      error
+	threadErr    error
+	lastThreadID string
+	lastCursor   string
+	lastLimit    int
+}
 
-func (*fakeSession) Sync(_ context.Context, _ syncCursor, _ *time.Time, _ int) ([]rawMessage, []conversationThread, syncCursor, error) {
+func (f *fakeSession) Sync(_ context.Context, _ syncCursor, _ *time.Time, _ int, mode string) ([]rawMessage, []conversationThread, syncCursor, error) {
+	f.lastSyncMode = mode
+	if f.syncErr != nil {
+		return nil, nil, syncCursor{}, f.syncErr
+	}
 	return []rawMessage{{Timestamp: time.Unix(1, 0).UTC(), ThreadID: "thread", ThreadName: "Ada", ThreadKind: "dm", SenderID: "ada", SenderName: "Ada", Text: "hello", MessageID: "message"}}, []conversationThread{{LastMessageAt: time.Unix(1, 0).UTC(), ThreadID: "thread", ThreadName: "Ada", ThreadKind: "dm"}}, syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: 1}, nil
+}
+func (f *fakeSession) FetchThreadMessages(_ context.Context, threadID, cursor string, limit int) ([]rawMessage, *conversationThread, string, bool, error) {
+	f.lastThreadID = threadID
+	f.lastCursor = cursor
+	f.lastLimit = limit
+	if f.threadErr != nil {
+		return nil, nil, "", false, f.threadErr
+	}
+	thread := &conversationThread{LastMessageAt: time.Unix(2, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm"}
+	return []rawMessage{{Timestamp: time.Unix(1, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm", SenderID: "ada", SenderName: "Ada", Text: "on-demand", MessageID: "m-thread"}}, thread, "next-cur", true, nil
 }
 func (*fakeSession) Send(_ context.Context, threadID, text string) (rawMessage, error) {
 	return rawMessage{Timestamp: time.Unix(2, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm", SenderName: "You", Text: text, MessageID: "sent", IsFromSelf: true}, nil
@@ -238,6 +259,63 @@ func TestConnectSurfacesSpecificPairingErrors(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestThreadMessagesAndRateLimitHeaders(t *testing.T) {
+	sess := &fakeSession{}
+	srv, err := newServer(testToken, &fakeProtocol{pair: &fakePairing{}, session: sess}, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp := callJSON(t, srv, "/v1/thread-messages", map[string]any{
+		"credentials": map[string]string{"session": "paired-session"},
+		"threadId":    "conv-42",
+		"limit":       25,
+	})
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.Code, resp.Body.String())
+	}
+	if sess.lastThreadID != "conv-42" || sess.lastLimit != 25 {
+		t.Fatalf("got threadId=%q limit=%d", sess.lastThreadID, sess.lastLimit)
+	}
+	if !strings.Contains(resp.Body.String(), `"hasMore":true`) || !strings.Contains(resp.Body.String(), `"messageId":"m-thread"`) {
+		t.Fatalf("unexpected body: %s", resp.Body.String())
+	}
+
+	// Unknown sync mode returns 400.
+	badMode := callJSON(t, srv, "/v1/sync", map[string]any{
+		"credentials": map[string]string{"session": "paired-session"},
+		"mode":        "invalid-mode",
+	})
+	if badMode.Code != http.StatusBadRequest {
+		t.Fatalf("bad mode status = %d, want 400", badMode.Code)
+	}
+
+	// Catalog sync mode passes through cleanly.
+	catalogResp := callJSON(t, srv, "/v1/sync", map[string]any{
+		"credentials": map[string]string{"session": "paired-session"},
+		"mode":        "catalog",
+	})
+	if catalogResp.Code != http.StatusOK || sess.lastSyncMode != "catalog" {
+		t.Fatalf("catalog status = %d, mode = %q", catalogResp.Code, sess.lastSyncMode)
+	}
+
+	// Rate limit error produces 429 with Retry-After header and retryAfterSeconds.
+	sess.threadErr = &rateLimitError{RetryAfter: 90 * time.Second, Err: errors.New("429")}
+	rlResp := callJSON(t, srv, "/v1/thread-messages", map[string]any{
+		"credentials": map[string]string{"session": "paired-session"},
+		"threadId":    "conv-42",
+	})
+	if rlResp.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate limit status = %d, want 429, body = %s", rlResp.Code, rlResp.Body.String())
+	}
+	if got := rlResp.Header().Get("Retry-After"); got != "90" {
+		t.Fatalf("Retry-After = %q, want 90", got)
+	}
+	if !strings.Contains(rlResp.Body.String(), `"retryAfterSeconds":90`) {
+		t.Fatalf("body = %s, want retryAfterSeconds:90", rlResp.Body.String())
+	}
 }
 
 func testServer(t *testing.T) *server {

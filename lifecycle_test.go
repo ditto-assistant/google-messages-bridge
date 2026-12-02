@@ -204,7 +204,7 @@ type blockingSyncSession struct {
 	closed  atomic.Int32
 }
 
-func (s *blockingSyncSession) Sync(ctx context.Context, _ syncCursor, _ *time.Time, _ int) ([]rawMessage, []conversationThread, syncCursor, error) {
+func (s *blockingSyncSession) Sync(ctx context.Context, _ syncCursor, _ *time.Time, _ int, _ string) ([]rawMessage, []conversationThread, syncCursor, error) {
 	close(s.started)
 	select {
 	case <-s.release:

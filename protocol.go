@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -302,6 +303,8 @@ type gmSyncClient interface {
 	GetConversation(context.Context, string) (*gmproto.Conversation, error)
 	FetchMessages(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
 	SendMessage(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+	DownloadMedia(context.Context, string, []byte) (io.ReadCloser, error)
+	UploadMedia(context.Context, []byte, string, string) (*gmproto.MediaContent, error)
 	Disconnect()
 }
 
@@ -479,8 +482,22 @@ func (s *libGMSession) handleLiveEvent(event any) {
 	}
 }
 
+const maxLiveBufferedBytes = 8 << 20
+
+func liveMessagePayloadBytes(msg rawMessage) int {
+	total := len(msg.Text)
+	for _, att := range msg.Attachments {
+		total += len(att.InlineData)
+	}
+	return total
+}
+
 func (s *libGMSession) trimLiveMessagesLocked() {
-	for len(s.liveMessages) > maxLiveBufferedMessages {
+	totalBytes := 0
+	for _, msg := range s.liveMessages {
+		totalBytes += liveMessagePayloadBytes(msg)
+	}
+	for len(s.liveMessages) > maxLiveBufferedMessages || (totalBytes > maxLiveBufferedBytes && len(s.liveMessages) > 1) {
 		var oldestID string
 		var oldestTS time.Time
 		first := true
@@ -494,6 +511,7 @@ func (s *libGMSession) trimLiveMessagesLocked() {
 		if oldestID == "" {
 			break
 		}
+		totalBytes -= liveMessagePayloadBytes(s.liveMessages[oldestID])
 		delete(s.liveMessages, oldestID)
 	}
 }
@@ -1256,20 +1274,127 @@ func (s *libGMSession) listConversations(ctx context.Context, includeArchive boo
 	return conversations, byID, archivedByID, droppedSpam, nil
 }
 
-func (s *libGMSession) Send(ctx context.Context, threadID, text string) (rawMessage, error) {
+const (
+	maxDownloadMediaBytes   = 25 << 20
+	maxSendAttachmentBytes  = 10 << 20
+	maxSendTotalBytes       = 25 << 20
+	maxSendAttachments      = 5
+	mediaDownloadTimeout    = 90 * time.Second
+)
+
+func (s *libGMSession) DownloadMedia(ctx context.Context, mediaID string, decryptionKey []byte) ([]byte, error) {
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return nil, errors.New("session is closed")
+	}
+	dlCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		dlCtx, cancel = context.WithTimeout(ctx, mediaDownloadTimeout)
+		defer cancel()
+	}
+	reader, err := client.DownloadMedia(dlCtx, mediaID, decryptionKey)
+	if err != nil {
+		return nil, classifyRateLimit(fmt.Errorf("download media: %w", err))
+	}
+	defer func() { _ = reader.Close() }()
+	data, err := io.ReadAll(io.LimitReader(reader, maxDownloadMediaBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read media: %w", err)
+	}
+	if len(data) > maxDownloadMediaBytes {
+		return nil, errors.New("media exceeds maximum 25 MiB download limit")
+	}
+	return data, nil
+}
+
+func (s *libGMSession) Send(ctx context.Context, threadID, text string, attachments []sendAttachment) (rawMessage, error) {
+	type decodedAttachment struct {
+		raw      []byte
+		fileName string
+		mimeType string
+	}
+	if len(attachments) > maxSendAttachments {
+		return rawMessage{}, fmt.Errorf("at most %d attachments are allowed", maxSendAttachments)
+	}
+	decoded := make([]decodedAttachment, 0, len(attachments))
+	var totalBytes int
+	for _, att := range attachments {
+		rawBytes, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(att.Data))
+		if decErr != nil || len(rawBytes) == 0 {
+			return rawMessage{}, errors.New("attachment data must be non-empty base64")
+		}
+		if len(rawBytes) > maxSendAttachmentBytes {
+			return rawMessage{}, errors.New("attachment exceeds maximum 10 MiB upload limit")
+		}
+		totalBytes += len(rawBytes)
+		if totalBytes > maxSendTotalBytes {
+			return rawMessage{}, errors.New("attachments exceed maximum 25 MiB total upload limit")
+		}
+		mimeType := strings.TrimSpace(att.ContentType)
+		if mimeType == "" {
+			mimeType = http.DetectContentType(rawBytes)
+		}
+		fileName := strings.TrimSpace(att.Name)
+		if fileName == "" {
+			fileName = "attachment"
+		}
+		decoded = append(decoded, decodedAttachment{raw: rawBytes, fileName: fileName, mimeType: mimeType})
+	}
+
+	s.mu.Lock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return rawMessage{}, errors.New("session is closed")
+	}
+
+	// Upload media outside s.mu so slow multi-MB transfers do not stall Sync or FetchThreadMessages.
+	var messageInfos []*gmproto.MessageInfo
+	var normalizedAttachments []attachment
+	for _, att := range decoded {
+		uploaded, upErr := client.UploadMedia(ctx, att.raw, att.fileName, att.mimeType)
+		if upErr != nil {
+			return rawMessage{}, classifyRateLimit(fmt.Errorf("upload media: %w", upErr))
+		}
+		if uploaded == nil {
+			return rawMessage{}, errors.New("upload media returned no content")
+		}
+		messageInfos = append(messageInfos, &gmproto.MessageInfo{
+			Data: &gmproto.MessageInfo_MediaContent{MediaContent: uploaded},
+		})
+		if norm, ok := normalizeMediaContent(uploaded); ok {
+			normalizedAttachments = append(normalizedAttachments, norm)
+		}
+	}
+	if strings.TrimSpace(text) != "" {
+		messageInfos = append(messageInfos, &gmproto.MessageInfo{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: text}},
+		})
+	}
+	if len(messageInfos) == 0 {
+		return rawMessage{}, errors.New("text or attachment is required")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.client == nil {
+		return rawMessage{}, errors.New("session is closed")
+	}
 	conversation, err := s.client.GetConversation(ctx, threadID)
 	if err != nil {
 		return rawMessage{}, classifyRateLimit(fmt.Errorf("get conversation: %w", err))
 	}
 	participantID, sim := selfParticipant(conversation)
 	tmpID := "ditto_" + uuid.NewString()
+
 	payload := &gmproto.SendMessageRequest{
 		ConversationID: threadID,
 		MessagePayload: &gmproto.MessagePayload{
 			TmpID: tmpID, ConversationID: threadID, ParticipantID: participantID, TmpID2: tmpID,
-			MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: text}}}},
+			MessageInfo: messageInfos,
 		},
 		SIMPayload: sim,
 		TmpID:      tmpID,
@@ -1287,7 +1412,7 @@ func (s *libGMSession) Send(ctx context.Context, threadID, text string) (rawMess
 	}
 	return rawMessage{
 		Timestamp: time.Now().UTC(), ThreadID: threadID, ThreadName: threadName(conversation), ThreadKind: threadKind,
-		SenderID: participantID, SenderName: "You", Text: text, MessageID: tmpID, IsFromSelf: true,
+		SenderID: participantID, SenderName: "You", Text: text, MessageID: tmpID, Attachments: normalizedAttachments, IsFromSelf: true,
 		ThreadArchived: isArchivedConversation(conversation, gmproto.ListConversationsRequest_UNKNOWN),
 	}, nil
 }

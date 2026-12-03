@@ -1,11 +1,15 @@
 package main
 
 import (
+	"encoding/base64"
 	"strings"
 	"time"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
+
+const maxInlineMediaBytes = 2 << 20
 
 func isSpamOrDeletedConversation(conversation *gmproto.Conversation) bool {
 	if conversation == nil {
@@ -83,50 +87,131 @@ func normalizeMessage(message *gmproto.Message, conversation *gmproto.Conversati
 	if conversation.GetIsGroupChat() {
 		threadKind = "group"
 	}
+	replyToID := ""
+	if reply := message.GetReplyMessage(); reply != nil {
+		replyToID = strings.TrimSpace(reply.GetMessageID())
+	}
 	return rawMessage{
-		Timestamp:      time.UnixMicro(message.GetTimestamp()).UTC(),
-		ThreadID:       message.GetConversationID(),
-		ThreadName:     threadName(conversation),
-		ThreadKind:     threadKind,
-		SenderID:       senderID,
-		SenderName:     senderName,
-		Text:           text,
-		MessageID:      message.GetMessageID(),
-		Attachments:    attachments,
-		IsFromSelf:     fromSelf,
-		ThreadArchived: archived,
+		Timestamp:        time.UnixMicro(message.GetTimestamp()).UTC(),
+		ThreadID:         message.GetConversationID(),
+		ThreadName:       threadName(conversation),
+		ThreadKind:       threadKind,
+		SenderID:         senderID,
+		SenderName:       senderName,
+		Text:             text,
+		MessageID:        message.GetMessageID(),
+		ReplyToMessageID: replyToID,
+		Attachments:      attachments,
+		IsFromSelf:       fromSelf,
+		ThreadArchived:   archived,
 	}, true
 }
 
 func extractMessageBody(message *gmproto.Message) string {
+	var parts []string
+	addPart := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		parts = append(parts, trimmed)
+	}
+	if subject := strings.TrimSpace(message.GetSubject()); subject != "" {
+		addPart(subject)
+	}
 	for _, info := range message.GetMessageInfo() {
 		if content := info.GetMessageContent(); content != nil {
-			if text := strings.TrimSpace(content.GetContent()); text != "" {
-				return text
-			}
+			addPart(content.GetContent())
+		}
+		if loc := info.GetLocationContent(); loc != nil && loc.GetMessageContent() != nil {
+			addPart(loc.GetMessageContent().GetContent())
 		}
 	}
-	return strings.TrimSpace(message.GetSubject())
+	return strings.Join(parts, "\n")
+}
+
+func normalizeMediaContent(media *gmproto.MediaContent) (attachment, bool) {
+	if media == nil {
+		return attachment{}, false
+	}
+	mime := strings.ToLower(strings.TrimSpace(media.GetMimeType()))
+	var formatInfo libgm.MediaType
+	if media.GetFormat() != 0 {
+		formatInfo = libgm.FormatToMediaType[media.GetFormat()]
+	}
+	if mime == "" && formatInfo.Format != "" {
+		mime = strings.ToLower(strings.TrimSpace(formatInfo.Format))
+	}
+	kind := "file"
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		kind = "image"
+	case strings.HasPrefix(mime, "video/"):
+		kind = "video"
+	case strings.HasPrefix(mime, "audio/"):
+		kind = "audio"
+	case media.GetFormat() != 0:
+		formatName := media.GetFormat().String()
+		switch {
+		case strings.HasPrefix(formatName, "IMAGE_"):
+			kind = "image"
+		case strings.HasPrefix(formatName, "VIDEO_"):
+			kind = "video"
+		case strings.HasPrefix(formatName, "AUDIO_"):
+			kind = "audio"
+		}
+	}
+	name := strings.TrimSpace(media.GetMediaName())
+	if name == "" {
+		if formatInfo.Extension != "" {
+			name = kind + "." + formatInfo.Extension
+		} else {
+			name = "Attachment"
+		}
+	}
+	att := attachment{
+		Type:        kind,
+		Name:        name,
+		ContentType: mime,
+		Size:        media.GetSize(),
+		MediaID:     strings.TrimSpace(media.GetMediaID()),
+	}
+	if dims := media.GetDimensions(); dims != nil {
+		if dims.GetWidth() > 0 {
+			att.Width = int(dims.GetWidth())
+		}
+		if dims.GetHeight() > 0 {
+			att.Height = int(dims.GetHeight())
+		}
+	}
+	if key := media.GetDecryptionKey(); len(key) > 0 {
+		att.DecryptionKey = base64.StdEncoding.EncodeToString(key)
+	}
+	if thumbID := strings.TrimSpace(media.GetThumbnailMediaID()); thumbID != "" {
+		att.ThumbnailMediaID = thumbID
+		if thumbKey := media.GetThumbnailDecryptionKey(); len(thumbKey) > 0 {
+			att.ThumbnailDecryptionKey = base64.StdEncoding.EncodeToString(thumbKey)
+		}
+	}
+	if data := media.GetMediaData(); len(data) > 0 && len(data) <= maxInlineMediaBytes {
+		att.InlineData = base64.StdEncoding.EncodeToString(data)
+	}
+	return att, true
 }
 
 func extractAttachments(message *gmproto.Message) []attachment {
 	var attachments []attachment
 	for _, info := range message.GetMessageInfo() {
-		media := info.GetMediaContent()
-		if media == nil {
-			continue
+		if media := info.GetMediaContent(); media != nil {
+			if att, ok := normalizeMediaContent(media); ok {
+				attachments = append(attachments, att)
+			}
 		}
-		mime := strings.ToLower(strings.TrimSpace(media.GetMimeType()))
-		kind := "file"
-		switch {
-		case strings.HasPrefix(mime, "image/"):
-			kind = "image"
-		case strings.HasPrefix(mime, "video/"):
-			kind = "video"
-		case strings.HasPrefix(mime, "audio/"):
-			kind = "audio"
+		if loc := info.GetLocationContent(); loc != nil && loc.GetMediaContent() != nil {
+			if att, ok := normalizeMediaContent(loc.GetMediaContent()); ok {
+				attachments = append(attachments, att)
+			}
 		}
-		attachments = append(attachments, attachment{Type: kind, Name: media.GetMediaName()})
 	}
 	return attachments
 }

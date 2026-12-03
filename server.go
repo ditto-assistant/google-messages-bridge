@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 
 const (
 	maxRequestBody         = 1 << 20
+	maxSendRequestBody     = 36 << 20
 	pairingTTL             = 5 * time.Minute
 	sessionIdleTTL         = 30 * time.Minute
 	maxSyncLimit           = 500
@@ -87,6 +89,7 @@ func (s *server) handler() http.Handler {
 	mux.Handle("POST /v1/sync", s.authenticate(http.HandlerFunc(s.handleSync)))
 	mux.Handle("POST /v1/thread-messages", s.authenticate(http.HandlerFunc(s.handleThreadMessages)))
 	mux.Handle("POST /v1/send", s.authenticate(http.HandlerFunc(s.handleSend)))
+	mux.Handle("POST /v1/media/download", s.authenticate(http.HandlerFunc(s.handleMediaDownload)))
 	return mux
 }
 
@@ -322,37 +325,125 @@ func (s *server) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Credentials credentials `json:"credentials"`
-		ThreadID    string      `json:"threadId"`
-		Text        string      `json:"text"`
+		Credentials credentials      `json:"credentials"`
+		ThreadID    string           `json:"threadId"`
+		Text        string           `json:"text"`
+		Attachments []sendAttachment `json:"attachments"`
 	}
-	if err := decodeRequest(r, &request); err != nil {
+	if err := decodeRequestWithLimit(r, &request, maxSendRequestBody); err != nil {
 		writeClientError(w, http.StatusBadRequest, err)
 		return
 	}
 	sessionValue := stringCredential(request.Credentials, "session")
 	request.ThreadID = strings.TrimSpace(request.ThreadID)
 	request.Text = strings.TrimSpace(request.Text)
-	if sessionValue == "" || request.ThreadID == "" || request.Text == "" {
-		writeClientError(w, http.StatusBadRequest, errors.New("session, threadId, and text are required"))
+	if sessionValue == "" || request.ThreadID == "" || (request.Text == "" && len(request.Attachments) == 0) {
+		writeClientError(w, http.StatusBadRequest, errors.New("session, threadId, and text or attachments are required"))
 		return
 	}
 	if len(request.Text) > 16<<10 {
 		writeClientError(w, http.StatusBadRequest, errors.New("text is too large"))
 		return
 	}
+	if len(request.Attachments) > maxSendAttachments {
+		writeClientError(w, http.StatusBadRequest, fmt.Errorf("at most %d attachments are allowed", maxSendAttachments))
+		return
+	}
+	var totalAttachmentBytes int
+	for _, att := range request.Attachments {
+		raw, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(att.Data))
+		if decErr != nil || len(raw) == 0 {
+			writeClientError(w, http.StatusBadRequest, errors.New("attachment data must be non-empty base64"))
+			return
+		}
+		if len(raw) > maxSendAttachmentBytes {
+			writeClientError(w, http.StatusBadRequest, errors.New("attachment exceeds maximum 10 MiB upload limit"))
+			return
+		}
+		totalAttachmentBytes += len(raw)
+		if totalAttachmentBytes > maxSendTotalBytes {
+			writeClientError(w, http.StatusBadRequest, errors.New("attachments exceed maximum 25 MiB total upload limit"))
+			return
+		}
+	}
 	bridge, err := s.getSession(r.Context(), sessionValue)
 	if err != nil {
 		writeUpstreamError(w, err, "session could not connect; reconnect Google Messages")
 		return
 	}
-	message, err := bridge.Send(r.Context(), request.ThreadID, request.Text)
+	message, err := bridge.Send(r.Context(), request.ThreadID, request.Text, request.Attachments)
 	if err != nil {
 		s.logger.Warn().Err(err).Str("thread_id", request.ThreadID).Msg("Google Messages send failed")
 		writeUpstreamError(w, err, "send failed; ensure the Android phone is online and Google Messages is the default SMS app")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": message})
+}
+
+func (s *server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Credentials   credentials `json:"credentials"`
+		MediaID       string      `json:"mediaId"`
+		DecryptionKey string      `json:"decryptionKey"`
+		ContentType   string      `json:"contentType"`
+	}
+	if err := decodeRequest(r, &request); err != nil {
+		writeClientError(w, http.StatusBadRequest, err)
+		return
+	}
+	sessionValue := stringCredential(request.Credentials, "session")
+	mediaID := strings.TrimSpace(request.MediaID)
+	keyRaw := strings.TrimSpace(request.DecryptionKey)
+	if sessionValue == "" || mediaID == "" || keyRaw == "" {
+		writeClientError(w, http.StatusBadRequest, errors.New("session, mediaId, and decryptionKey are required"))
+		return
+	}
+	if len(mediaID) > 512 || len(keyRaw) > 512 {
+		writeClientError(w, http.StatusBadRequest, errors.New("mediaId or decryptionKey is too large"))
+		return
+	}
+	keyBytes, err := base64.StdEncoding.DecodeString(keyRaw)
+	if err != nil || len(keyBytes) == 0 || len(keyBytes) > 128 {
+		writeClientError(w, http.StatusBadRequest, errors.New("decryptionKey must be valid base64"))
+		return
+	}
+	bridge, err := s.getSession(r.Context(), sessionValue)
+	if err != nil {
+		s.logger.Warn().Err(err).Msg("failed to open Google Messages session for media download")
+		writeUpstreamError(w, err, "session could not connect; reconnect Google Messages")
+		return
+	}
+	data, err := bridge.DownloadMedia(r.Context(), mediaID, keyBytes)
+	if err != nil {
+		s.logger.Warn().Err(err).Str("media_id", mediaID).Msg("Google Messages media download failed")
+		writeUpstreamError(w, err, "could not download attachment; ensure the Android phone is online")
+		return
+	}
+	contentType := sanitizeMediaContentType(request.ContentType)
+	if contentType == "" {
+		contentType = http.DetectContentType(data)
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func sanitizeMediaContentType(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(trimmed, ';'); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	}
+	if trimmed == "" || len(trimmed) > 128 || strings.ContainsAny(trimmed, "\r\n ") {
+		return ""
+	}
+	major, minor, ok := strings.Cut(trimmed, "/")
+	if !ok || major == "" || minor == "" || minor == "*" {
+		return ""
+	}
+	return strings.ToLower(major + "/" + minor)
 }
 
 func writeUpstreamError(w http.ResponseWriter, err error, fallbackMessage string) {
@@ -433,7 +524,11 @@ func (s *server) cleanupLoop() {
 }
 
 func decodeRequest(r *http.Request, target any) error {
-	reader := http.MaxBytesReader(nil, r.Body, maxRequestBody)
+	return decodeRequestWithLimit(r, target, maxRequestBody)
+}
+
+func decodeRequestWithLimit(r *http.Request, target any, limit int64) error {
+	reader := http.MaxBytesReader(nil, r.Body, limit)
 	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {

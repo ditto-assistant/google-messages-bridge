@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,12 +60,17 @@ func (p *fakePairing) Wait(context.Context) (string, string, error) {
 func (*fakePairing) Close() {}
 
 type fakeSession struct {
-	lastSyncMode string
-	syncErr      error
-	threadErr    error
-	lastThreadID string
-	lastCursor   string
-	lastLimit    int
+	lastSyncMode        string
+	syncErr             error
+	threadErr           error
+	mediaErr            error
+	mediaBytes          []byte
+	lastMediaID         string
+	lastDecryptionKey   []byte
+	lastSendAttachments []sendAttachment
+	lastThreadID        string
+	lastCursor          string
+	lastLimit           int
 }
 
 func (f *fakeSession) Sync(_ context.Context, _ syncCursor, _ *time.Time, _ int, mode string) ([]rawMessage, []conversationThread, syncCursor, error) {
@@ -84,8 +90,24 @@ func (f *fakeSession) FetchThreadMessages(_ context.Context, threadID, cursor st
 	thread := &conversationThread{LastMessageAt: time.Unix(2, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm"}
 	return []rawMessage{{Timestamp: time.Unix(1, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm", SenderID: "ada", SenderName: "Ada", Text: "on-demand", MessageID: "m-thread"}}, thread, "next-cur", true, nil
 }
-func (*fakeSession) Send(_ context.Context, threadID, text string) (rawMessage, error) {
-	return rawMessage{Timestamp: time.Unix(2, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm", SenderName: "You", Text: text, MessageID: "sent", IsFromSelf: true}, nil
+func (f *fakeSession) Send(_ context.Context, threadID, text string, attachments []sendAttachment) (rawMessage, error) {
+	f.lastSendAttachments = attachments
+	var outAtts []attachment
+	for _, a := range attachments {
+		outAtts = append(outAtts, attachment{Type: "image", Name: a.Name, ContentType: a.ContentType, MediaID: "uploaded-1"})
+	}
+	return rawMessage{Timestamp: time.Unix(2, 0).UTC(), ThreadID: threadID, ThreadName: "Ada", ThreadKind: "dm", SenderName: "You", Text: text, MessageID: "sent", Attachments: outAtts, IsFromSelf: true}, nil
+}
+func (f *fakeSession) DownloadMedia(_ context.Context, mediaID string, key []byte) ([]byte, error) {
+	f.lastMediaID = mediaID
+	f.lastDecryptionKey = append([]byte(nil), key...)
+	if f.mediaErr != nil {
+		return nil, f.mediaErr
+	}
+	if len(f.mediaBytes) > 0 {
+		return f.mediaBytes, nil
+	}
+	return []byte("png-bytes"), nil
 }
 func (*fakeSession) Close() {}
 
@@ -315,6 +337,67 @@ func TestThreadMessagesAndRateLimitHeaders(t *testing.T) {
 	}
 	if !strings.Contains(rlResp.Body.String(), `"retryAfterSeconds":90`) {
 		t.Fatalf("body = %s, want retryAfterSeconds:90", rlResp.Body.String())
+	}
+}
+
+func TestMediaDownloadAndSendAttachments(t *testing.T) {
+	sess := &fakeSession{mediaBytes: []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}}
+	srv, err := newServer(testToken, &fakeProtocol{pair: &fakePairing{}, session: sess}, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	dl := callJSON(t, srv, "/v1/media/download", map[string]any{
+		"credentials":   map[string]string{"session": "paired-session"},
+		"mediaId":       "media-123",
+		"decryptionKey": key,
+		"contentType":   "image/png",
+	})
+	if dl.Code != http.StatusOK {
+		t.Fatalf("media download status = %d, body = %s", dl.Code, dl.Body.String())
+	}
+	if dl.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("Content-Type = %q, want image/png", dl.Header().Get("Content-Type"))
+	}
+	if !bytes.Equal(dl.Body.Bytes(), sess.mediaBytes) || sess.lastMediaID != "media-123" {
+		t.Fatalf("unexpected downloaded media: len=%d mediaId=%q", dl.Body.Len(), sess.lastMediaID)
+	}
+
+	badKey := callJSON(t, srv, "/v1/media/download", map[string]any{
+		"credentials":   map[string]string{"session": "paired-session"},
+		"mediaId":       "media-123",
+		"decryptionKey": "not-base64!!!",
+	})
+	if badKey.Code != http.StatusBadRequest {
+		t.Fatalf("bad key status = %d, want 400", badKey.Code)
+	}
+
+	sendAtt := callJSON(t, srv, "/v1/send", map[string]any{
+		"credentials": map[string]string{"session": "paired-session"},
+		"threadId":    "thread-1",
+		"text":        "",
+		"attachments": []map[string]any{{
+			"name":        "photo.png",
+			"contentType": "image/png",
+			"data":        base64.StdEncoding.EncodeToString([]byte("img")),
+		}},
+	})
+	if sendAtt.Code != http.StatusOK || len(sess.lastSendAttachments) != 1 || sess.lastSendAttachments[0].Name != "photo.png" {
+		t.Fatalf("send attachment status = %d, body = %s", sendAtt.Code, sendAtt.Body.String())
+	}
+
+	badAtt := callJSON(t, srv, "/v1/send", map[string]any{
+		"credentials": map[string]string{"session": "valid-session"},
+		"threadId":    "conv-1",
+		"attachments": []map[string]any{{
+			"name":        "broken.png",
+			"contentType": "image/png",
+			"data":        "!!!not-base64!!!",
+		}},
+	})
+	if badAtt.Code != http.StatusBadRequest {
+		t.Fatalf("malformed base64 attachment status = %d, want 400; body = %s", badAtt.Code, badAtt.Body.String())
 	}
 }
 

@@ -526,6 +526,8 @@ func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, 
 				continue
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			case <-s.stopCh:
+				return nil, errors.New("bridge is shutting down")
 			}
 		}
 		call := &openSessionCall{done: make(chan struct{})}
@@ -540,10 +542,21 @@ func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, 
 		}
 
 		// Detach the OpenSession handshake from a single caller's cancellation
-		// when multiple callers share the same in-flight open, bounded by a 45s cap.
+		// when multiple callers share the same in-flight open, bounded by a 45s cap
+		// and canceled promptly on server shutdown.
 		openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		stopWatchDone := make(chan struct{})
+		go func() {
+			defer close(stopWatchDone)
+			select {
+			case <-s.stopCh:
+				cancel()
+			case <-openCtx.Done():
+			}
+		}()
 		opened, err := s.protocol.OpenSession(openCtx, opaque)
 		cancel()
+		<-stopWatchDone
 
 		s.sessionsMu.Lock()
 		delete(s.opening, key)

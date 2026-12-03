@@ -423,10 +423,14 @@ func (p *countingProtocol) StartPairing(context.Context, pairingMethod, map[stri
 	return &fakePairing{}, nil
 }
 
-func (p *countingProtocol) OpenSession(context.Context, string) (bridgeSession, error) {
+func (p *countingProtocol) OpenSession(ctx context.Context, _ string) (bridgeSession, error) {
 	p.opens.Add(1)
 	if p.gate != nil {
-		<-p.gate
+		select {
+		case <-p.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	sess := &livenessFakeSession{}
 	p.mu.Lock()
@@ -485,6 +489,55 @@ func TestGetSessionCoalescesConcurrentOpensAndEvictsDeadSessions(t *testing.T) {
 	}
 	if got := proto.opens.Load(); got != 2 {
 		t.Fatalf("OpenSession calls after evict = %d, want 2", got)
+	}
+}
+
+func TestGetSessionCancelsOpenAndWakesWaitersOnClose(t *testing.T) {
+	proto := &countingProtocol{gate: make(chan struct{})}
+	srv, err := newServer(testToken, proto, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := srv.getSession(context.Background(), "shutdown-opaque")
+		leaderDone <- err
+	}()
+
+	// Wait until leader has entered OpenSession so the second caller joins as a waiter.
+	deadline := time.Now().Add(time.Second)
+	for proto.opens.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if proto.opens.Load() != 1 {
+		t.Fatalf("expected leader to start OpenSession")
+	}
+
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := srv.getSession(context.Background(), "shutdown-opaque")
+		waiterDone <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	srv.Close()
+
+	select {
+	case err := <-waiterDone:
+		if err == nil {
+			t.Fatal("expected waiter error on server close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter blocked past server close")
+	}
+	select {
+	case err := <-leaderDone:
+		if err == nil {
+			t.Fatal("expected leader error on server close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader OpenSession was not canceled on server close")
 	}
 }
 

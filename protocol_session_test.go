@@ -931,15 +931,16 @@ func TestMergeThreadsPropagatesAuthoritativeArchiveTransitions(t *testing.T) {
 
 func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *testing.T) {
 	now := time.Now().UTC()
-	conv := &gmproto.Conversation{
-		ConversationID:       "conv-1",
-		Name:                 "Alex",
-		LastMessageTimestamp: now.UnixMicro(),
-		Status:               gmproto.ConversationStatus_ACTIVE,
-	}
 	fake := &fakeGMSyncClient{
 		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
-			gmproto.ListConversationsRequest_INBOX: {conv},
+			gmproto.ListConversationsRequest_INBOX: {
+				{
+					ConversationID:       "conv-1",
+					Name:                 "Alex",
+					LastMessageTimestamp: now.UnixMicro(),
+					Status:               gmproto.ConversationStatus_ACTIVE,
+				},
+			},
 		},
 		messages: map[string][]*gmproto.Message{
 			"conv-1": {

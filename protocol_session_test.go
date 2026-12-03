@@ -405,6 +405,27 @@ func TestSessionSendWithAttachmentsAndDownloadMedia(t *testing.T) {
 	if err != nil || !bytes.Equal(gotBytes, []byte("hello-image-bytes")) {
 		t.Fatalf("DownloadMedia = (%q, %v)", gotBytes, err)
 	}
+
+	// Verify live-event byte budget evicts oldest large inline payloads.
+	sess.liveMu.Lock()
+	sess.liveMessages = make(map[string]rawMessage)
+	bigInline := strings.Repeat("A", 3<<20)
+	baseTS := time.Now().UTC()
+	for i := range 5 {
+		id := fmt.Sprintf("live-big-%d", i)
+		sess.liveMessages[id] = rawMessage{
+			MessageID:   id,
+			ThreadID:    "conv-1",
+			Timestamp:   baseTS.Add(time.Duration(i) * time.Second),
+			Attachments: []attachment{{Type: "image", InlineData: bigInline}},
+		}
+		sess.trimLiveMessagesLocked()
+	}
+	bufferedCount := len(sess.liveMessages)
+	sess.liveMu.Unlock()
+	if bufferedCount > 2 {
+		t.Fatalf("liveMessages byte budget not enforced: count = %d, want <= 2", bufferedCount)
+	}
 }
 
 func TestStrategicCatalogSyncAndOnDemandThreadFetch(t *testing.T) {

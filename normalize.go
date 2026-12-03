@@ -109,16 +109,11 @@ func normalizeMessage(message *gmproto.Message, conversation *gmproto.Conversati
 
 func extractMessageBody(message *gmproto.Message) string {
 	var parts []string
-	seen := make(map[string]struct{})
 	addPart := func(raw string) {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			return
 		}
-		if _, dup := seen[trimmed]; dup {
-			return
-		}
-		seen[trimmed] = struct{}{}
 		parts = append(parts, trimmed)
 	}
 	if subject := strings.TrimSpace(message.GetSubject()); subject != "" {

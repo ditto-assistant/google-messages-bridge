@@ -145,4 +145,19 @@ func TestNormalizeAttachmentOnlyMessage(t *testing.T) {
 	if second.Type != "image" || second.ContentType != "image/png" || second.InlineData == "" {
 		t.Fatalf("second attachment = %#v", second)
 	}
+
+	repeated := &gmproto.Message{
+		MessageID:      "message-rep",
+		ConversationID: "thread-2",
+		Timestamp:      time.Now().UnixMicro(),
+		MessageInfo: []*gmproto.MessageInfo{
+			{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "A"}}},
+			{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "B"}}},
+			{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "A"}}},
+		},
+	}
+	repGot, ok := normalizeMessage(repeated, &gmproto.Conversation{ConversationID: "thread-2"}, false)
+	if !ok || repGot.Text != "A\nB\nA" {
+		t.Fatalf("repeated parts = %q (ok=%v), want A\\nB\\nA", repGot.Text, ok)
+	}
 }

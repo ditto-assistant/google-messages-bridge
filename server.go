@@ -349,6 +349,23 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeClientError(w, http.StatusBadRequest, fmt.Errorf("at most %d attachments are allowed", maxSendAttachments))
 		return
 	}
+	var totalAttachmentBytes int
+	for _, att := range request.Attachments {
+		raw, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(att.Data))
+		if decErr != nil || len(raw) == 0 {
+			writeClientError(w, http.StatusBadRequest, errors.New("attachment data must be non-empty base64"))
+			return
+		}
+		if len(raw) > maxSendAttachmentBytes {
+			writeClientError(w, http.StatusBadRequest, errors.New("attachment exceeds maximum 10 MiB upload limit"))
+			return
+		}
+		totalAttachmentBytes += len(raw)
+		if totalAttachmentBytes > maxSendTotalBytes {
+			writeClientError(w, http.StatusBadRequest, errors.New("attachments exceed maximum 25 MiB total upload limit"))
+			return
+		}
+	}
 	bridge, err := s.getSession(r.Context(), sessionValue)
 	if err != nil {
 		writeUpstreamError(w, err, "session could not connect; reconnect Google Messages")

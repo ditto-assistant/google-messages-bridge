@@ -386,6 +386,19 @@ func TestMediaDownloadAndSendAttachments(t *testing.T) {
 	if sendAtt.Code != http.StatusOK || len(sess.lastSendAttachments) != 1 || sess.lastSendAttachments[0].Name != "photo.png" {
 		t.Fatalf("send attachment status = %d, body = %s", sendAtt.Code, sendAtt.Body.String())
 	}
+
+	badAtt := callJSON(t, srv, "/v1/send", map[string]any{
+		"credentials": map[string]string{"session": "valid-session"},
+		"threadId":    "conv-1",
+		"attachments": []map[string]any{{
+			"name":        "broken.png",
+			"contentType": "image/png",
+			"data":        "!!!not-base64!!!",
+		}},
+	})
+	if badAtt.Code != http.StatusBadRequest {
+		t.Fatalf("malformed base64 attachment status = %d, want 400; body = %s", badAtt.Code, badAtt.Body.String())
+	}
 }
 
 func testServer(t *testing.T) *server {

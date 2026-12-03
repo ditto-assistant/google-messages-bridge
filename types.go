@@ -8,23 +8,39 @@ import (
 type credentials map[string]any
 
 type attachment struct {
-	Type string `json:"type"`
-	Name string `json:"name,omitempty"`
-	URL  string `json:"url,omitempty"`
+	Type                   string `json:"type"`
+	Name                   string `json:"name,omitempty"`
+	URL                    string `json:"url,omitempty"`
+	ContentType            string `json:"contentType,omitempty"`
+	Size                   int64  `json:"size,omitempty"`
+	Width                  int    `json:"width,omitempty"`
+	Height                 int    `json:"height,omitempty"`
+	MediaID                string `json:"mediaId,omitempty"`
+	DecryptionKey          string `json:"decryptionKey,omitempty"`
+	ThumbnailMediaID       string `json:"thumbnailMediaId,omitempty"`
+	ThumbnailDecryptionKey string `json:"thumbnailDecryptionKey,omitempty"`
+	InlineData             string `json:"inlineData,omitempty"`
+}
+
+type sendAttachment struct {
+	Name        string `json:"name"`
+	ContentType string `json:"contentType,omitempty"`
+	Data        string `json:"data"`
 }
 
 type rawMessage struct {
-	Timestamp      time.Time    `json:"timestamp"`
-	ThreadID       string       `json:"threadId"`
-	ThreadName     string       `json:"threadName"`
-	ThreadKind     string       `json:"threadKind"`
-	SenderID       string       `json:"senderId"`
-	SenderName     string       `json:"senderName"`
-	Text           string       `json:"text"`
-	MessageID      string       `json:"messageId"`
-	Attachments    []attachment `json:"attachments,omitempty"`
-	IsFromSelf     bool         `json:"isFromSelf"`
-	ThreadArchived bool         `json:"threadArchived,omitempty"`
+	Timestamp        time.Time    `json:"timestamp"`
+	ThreadID         string       `json:"threadId"`
+	ThreadName       string       `json:"threadName"`
+	ThreadKind       string       `json:"threadKind"`
+	SenderID         string       `json:"senderId"`
+	SenderName       string       `json:"senderName"`
+	Text             string       `json:"text"`
+	MessageID        string       `json:"messageId"`
+	ReplyToMessageID string       `json:"replyToMessageId,omitempty"`
+	Attachments      []attachment `json:"attachments,omitempty"`
+	IsFromSelf       bool         `json:"isFromSelf"`
+	ThreadArchived   bool         `json:"threadArchived,omitempty"`
 }
 
 // conversationThread is the lightweight conversation catalog returned beside
@@ -65,7 +81,8 @@ const (
 type bridgeSession interface {
 	Sync(context.Context, syncCursor, *time.Time, int, string) ([]rawMessage, []conversationThread, syncCursor, error)
 	FetchThreadMessages(context.Context, string, string, int) ([]rawMessage, *conversationThread, string, bool, error)
-	Send(context.Context, string, string) (rawMessage, error)
+	Send(context.Context, string, string, []sendAttachment) (rawMessage, error)
+	DownloadMedia(context.Context, string, []byte) ([]byte, error)
 	Close()
 }
 

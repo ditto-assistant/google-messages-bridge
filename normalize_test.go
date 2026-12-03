@@ -103,12 +103,46 @@ func TestIsArchivedConversationDetectsArchiveFolderAndStatus(t *testing.T) {
 }
 
 func TestNormalizeAttachmentOnlyMessage(t *testing.T) {
+	subject := "Weekend photos"
 	message := &gmproto.Message{
 		MessageID: "message-2", ConversationID: "thread-2", Timestamp: time.Now().UnixMicro(),
-		MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MimeType: "image/jpeg", MediaName: "photo.jpg"}}}},
+		Subject:      &subject,
+		ReplyMessage: &gmproto.ReplyMessage{MessageID: "parent-1"},
+		MessageInfo: []*gmproto.MessageInfo{
+			{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+				Format:        gmproto.MediaFormats_IMAGE_JPEG,
+				MediaID:       "media-abc",
+				MediaName:     "photo.jpg",
+				Size:          12345,
+				Dimensions:    &gmproto.Dimensions{Width: 1200, Height: 800},
+				DecryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+				MimeType:      "image/jpeg",
+			}}},
+			{Data: &gmproto.MessageInfo_LocationContent{LocationContent: &gmproto.LocationContent{
+				MessageContent: &gmproto.MessageContent{Content: "123 Main St"},
+				MediaContent: &gmproto.MediaContent{
+					Format:    gmproto.MediaFormats_IMAGE_PNG,
+					MediaData: []byte("inline-map"),
+				},
+			}}},
+		},
 	}
 	got, ok := normalizeMessage(message, &gmproto.Conversation{ConversationID: "thread-2", IsGroupChat: true}, true)
-	if !ok || len(got.Attachments) != 1 || got.Attachments[0].Type != "image" || got.ThreadKind != "group" || !got.ThreadArchived {
+	if !ok || len(got.Attachments) != 2 || got.Attachments[0].Type != "image" || got.ThreadKind != "group" || !got.ThreadArchived {
 		t.Fatalf("normalizeMessage() = %#v, %v", got, ok)
+	}
+	if got.Text != "Weekend photos\n123 Main St" {
+		t.Fatalf("Text = %q", got.Text)
+	}
+	if got.ReplyToMessageID != "parent-1" {
+		t.Fatalf("ReplyToMessageID = %q", got.ReplyToMessageID)
+	}
+	first := got.Attachments[0]
+	if first.MediaID != "media-abc" || first.DecryptionKey == "" || first.ContentType != "image/jpeg" || first.Size != 12345 || first.Width != 1200 || first.Height != 800 {
+		t.Fatalf("first attachment = %#v", first)
+	}
+	second := got.Attachments[1]
+	if second.Type != "image" || second.ContentType != "image/png" || second.InlineData == "" {
+		t.Fatalf("second attachment = %#v", second)
 	}
 }

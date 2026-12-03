@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -68,6 +70,10 @@ type fakeGMSyncClient struct {
 	fetchedIDs   []string
 	listedFolders []gmproto.ListConversationsRequest_Folder
 	sendStatus   gmproto.SendMessageResponse_Status
+	lastSendReq  *gmproto.SendMessageRequest
+	downloadData []byte
+	downloadErr  error
+	uploadErr    error
 	getCalls     []string
 }
 
@@ -95,12 +101,33 @@ func (f *fakeGMSyncClient) FetchMessages(_ context.Context, id string, count int
 	return &gmproto.ListMessagesResponse{Messages: f.messages[id], Cursor: f.cursors[id]}, nil
 }
 
-func (f *fakeGMSyncClient) SendMessage(_ context.Context, _ *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+func (f *fakeGMSyncClient) SendMessage(_ context.Context, req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
+	f.lastSendReq = req
 	status := f.sendStatus
 	if status == 0 {
 		status = gmproto.SendMessageResponse_SUCCESS
 	}
 	return &gmproto.SendMessageResponse{Status: status}, nil
+}
+
+func (f *fakeGMSyncClient) DownloadMedia(_ context.Context, _ string, _ []byte) (io.ReadCloser, error) {
+	if f.downloadErr != nil {
+		return nil, f.downloadErr
+	}
+	return io.NopCloser(bytes.NewReader(f.downloadData)), nil
+}
+
+func (f *fakeGMSyncClient) UploadMedia(_ context.Context, data []byte, fileName, mime string) (*gmproto.MediaContent, error) {
+	if f.uploadErr != nil {
+		return nil, f.uploadErr
+	}
+	return &gmproto.MediaContent{
+		MediaID:       "uploaded-media-id",
+		MediaName:     fileName,
+		MimeType:      mime,
+		Size:          int64(len(data)),
+		DecryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+	}, nil
 }
 
 func (f *fakeGMSyncClient) Disconnect() {}
@@ -341,7 +368,7 @@ func TestSendSetsThreadArchivedForArchivedConversation(t *testing.T) {
 				},
 			}
 			sess := &libGMSession{client: client, logger: zerolog.Nop()}
-			msg, err := sess.Send(context.Background(), "conv-1", "hello")
+			msg, err := sess.Send(context.Background(), "conv-1", "hello", nil)
 			if err != nil {
 				t.Fatalf("Send failed: %v", err)
 			}
@@ -349,6 +376,34 @@ func TestSendSetsThreadArchivedForArchivedConversation(t *testing.T) {
 				t.Fatalf("ThreadArchived = %v, want %v", msg.ThreadArchived, tc.archived)
 			}
 		})
+	}
+}
+
+func TestSessionSendWithAttachmentsAndDownloadMedia(t *testing.T) {
+	client := &fakeGMSyncClient{
+		byID: map[string]*gmproto.Conversation{
+			"conv-1": {ConversationID: "conv-1", Name: "Alex", Status: gmproto.ConversationStatus_ACTIVE},
+		},
+		downloadData: []byte("hello-image-bytes"),
+	}
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	msg, err := sess.Send(context.Background(), "conv-1", "check this out", []sendAttachment{{
+		Name:        "pic.jpg",
+		ContentType: "image/jpeg",
+		Data:        base64.StdEncoding.EncodeToString([]byte("raw-jpeg")),
+	}})
+	if err != nil {
+		t.Fatalf("Send with attachment failed: %v", err)
+	}
+	if len(msg.Attachments) != 1 || msg.Attachments[0].MediaID != "uploaded-media-id" || msg.Attachments[0].Type != "image" {
+		t.Fatalf("unexpected sent attachments: %#v", msg.Attachments)
+	}
+	if len(client.lastSendReq.GetMessagePayload().GetMessageInfo()) != 2 {
+		t.Fatalf("expected 2 MessageInfo entries (media + text), got %d", len(client.lastSendReq.GetMessagePayload().GetMessageInfo()))
+	}
+	gotBytes, err := sess.DownloadMedia(context.Background(), "m1", []byte("key"))
+	if err != nil || !bytes.Equal(gotBytes, []byte("hello-image-bytes")) {
+		t.Fatalf("DownloadMedia = (%q, %v)", gotBytes, err)
 	}
 }
 

@@ -48,11 +48,34 @@ type managedSession struct {
 	lastUse time.Time
 }
 
+type openSessionCall struct {
+	done    chan struct{}
+	session bridgeSession
+	err     error
+}
+
+type sessionLiveness interface {
+	Alive() bool
+}
+
+func sessionAlive(session bridgeSession) bool {
+	if session == nil {
+		return false
+	}
+	if check, ok := session.(sessionLiveness); ok {
+		return check.Alive()
+	}
+	return true
+}
+
 type server struct {
 	token    string
 	protocol protocol
 	logger   zerolog.Logger
 	now      func() time.Time
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
 
 	flowsMu     sync.Mutex
 	flows       map[string]*pairFlow
@@ -60,6 +83,7 @@ type server struct {
 
 	sessionsMu     sync.Mutex
 	sessions       map[[sha256.Size]byte]*managedSession
+	opening        map[[sha256.Size]byte]*openSessionCall
 	sessionsClosed bool
 }
 
@@ -72,7 +96,10 @@ func newServer(token string, proto protocol, logger zerolog.Logger) (*server, er
 	}
 	s := &server{
 		token: token, protocol: proto, logger: logger, now: time.Now,
-		flows: make(map[string]*pairFlow), sessions: make(map[[sha256.Size]byte]*managedSession),
+		stopCh:   make(chan struct{}),
+		flows:    make(map[string]*pairFlow),
+		sessions: make(map[[sha256.Size]byte]*managedSession),
+		opening:  make(map[[sha256.Size]byte]*openSessionCall),
 	}
 	go s.cleanupLoop()
 	return s, nil
@@ -350,8 +377,8 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var totalAttachmentBytes int
-	for _, att := range request.Attachments {
-		raw, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(att.Data))
+	for i := range request.Attachments {
+		raw, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(request.Attachments[i].Data))
 		if decErr != nil || len(raw) == 0 {
 			writeClientError(w, http.StatusBadRequest, errors.New("attachment data must be non-empty base64"))
 			return
@@ -365,6 +392,7 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 			writeClientError(w, http.StatusBadRequest, errors.New("attachments exceed maximum 25 MiB total upload limit"))
 			return
 		}
+		request.Attachments[i].rawBytes = raw
 	}
 	bridge, err := s.getSession(r.Context(), sessionValue)
 	if err != nil {
@@ -465,43 +493,120 @@ func writeUpstreamError(w http.ResponseWriter, err error, fallbackMessage string
 
 func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, error) {
 	key := sha256.Sum256([]byte(opaque))
-	s.sessionsMu.Lock()
-	if s.sessionsClosed {
+	for {
+		var deadSession bridgeSession
+		s.sessionsMu.Lock()
+		if s.sessionsClosed {
+			s.sessionsMu.Unlock()
+			return nil, errors.New("bridge is shutting down")
+		}
+		if existing := s.sessions[key]; existing != nil {
+			if sessionAlive(existing.session) {
+				existing.lastUse = s.now()
+				session := existing.session
+				s.sessionsMu.Unlock()
+				return session, nil
+			}
+			deadSession = existing.session
+			delete(s.sessions, key)
+		}
+		if inflight := s.opening[key]; inflight != nil {
+			s.sessionsMu.Unlock()
+			if deadSession != nil {
+				deadSession.Close()
+			}
+			select {
+			case <-inflight.done:
+				if inflight.err != nil {
+					return nil, inflight.err
+				}
+				if sessionAlive(inflight.session) {
+					return inflight.session, nil
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-s.stopCh:
+				return nil, errors.New("bridge is shutting down")
+			}
+		}
+		call := &openSessionCall{done: make(chan struct{})}
+		if s.opening == nil {
+			s.opening = make(map[[sha256.Size]byte]*openSessionCall)
+		}
+		s.opening[key] = call
 		s.sessionsMu.Unlock()
-		return nil, errors.New("bridge is shutting down")
-	}
-	if existing := s.sessions[key]; existing != nil {
-		existing.lastUse = s.now()
-		session := existing.session
-		s.sessionsMu.Unlock()
-		return session, nil
-	}
-	s.sessionsMu.Unlock()
 
-	opened, err := s.protocol.OpenSession(ctx, opaque)
-	if err != nil {
-		return nil, err
-	}
-	s.sessionsMu.Lock()
-	if s.sessionsClosed {
+		if deadSession != nil {
+			deadSession.Close()
+		}
+
+		// Detach the OpenSession handshake from a single caller's cancellation
+		// when multiple callers share the same in-flight open, bounded by a 45s cap
+		// and canceled promptly on server shutdown.
+		openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		stopWatchDone := make(chan struct{})
+		go func() {
+			defer close(stopWatchDone)
+			select {
+			case <-s.stopCh:
+				cancel()
+			case <-openCtx.Done():
+			}
+		}()
+		var opened bridgeSession
+		var err error
+		func() {
+			defer func() {
+				if recover() != nil {
+					err = errors.New("session opener panicked")
+				}
+			}()
+			opened, err = s.protocol.OpenSession(openCtx, opaque)
+		}()
+		cancel()
+		<-stopWatchDone
+
+		s.sessionsMu.Lock()
+		delete(s.opening, key)
+		if err != nil {
+			call.err = err
+			close(call.done)
+			s.sessionsMu.Unlock()
+			return nil, err
+		}
+		if s.sessionsClosed {
+			call.err = errors.New("bridge is shutting down")
+			close(call.done)
+			s.sessionsMu.Unlock()
+			opened.Close()
+			return nil, call.err
+		}
+		if existing := s.sessions[key]; existing != nil && sessionAlive(existing.session) {
+			existing.lastUse = s.now()
+			call.session = existing.session
+			close(call.done)
+			s.sessionsMu.Unlock()
+			opened.Close()
+			return existing.session, nil
+		}
+		s.sessions[key] = &managedSession{session: opened, lastUse: s.now()}
+		call.session = opened
+		close(call.done)
 		s.sessionsMu.Unlock()
-		opened.Close()
-		return nil, errors.New("bridge is shutting down")
+		return opened, nil
 	}
-	if existing := s.sessions[key]; existing != nil {
-		s.sessionsMu.Unlock()
-		opened.Close()
-		return existing.session, nil
-	}
-	s.sessions[key] = &managedSession{session: opened, lastUse: s.now()}
-	s.sessionsMu.Unlock()
-	return opened, nil
 }
 
 func (s *server) cleanupLoop() {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-ticker.C:
+		}
 		now := s.now()
 		s.flowsMu.Lock()
 		for id, flow := range s.flows {
@@ -512,14 +617,18 @@ func (s *server) cleanupLoop() {
 		}
 		s.flowsMu.Unlock()
 
+		var stale []bridgeSession
 		s.sessionsMu.Lock()
 		for key, managed := range s.sessions {
-			if now.Sub(managed.lastUse) > sessionIdleTTL {
-				managed.session.Close()
+			if now.Sub(managed.lastUse) > sessionIdleTTL || !sessionAlive(managed.session) {
+				stale = append(stale, managed.session)
 				delete(s.sessions, key)
 			}
 		}
 		s.sessionsMu.Unlock()
+		for _, sess := range stale {
+			sess.Close()
+		}
 	}
 }
 

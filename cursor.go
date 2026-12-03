@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,16 @@ const (
 	cursorVersion            = 1
 	maxCursorBytes           = 64 << 10
 	maxCursorConversationIDs = 200
+	maxCursorPageSkipIDs     = 500
+	maxCursorSkipIDLen       = 32
 	cursorPhaseBatch         = "batch"
 	cursorPhaseLive          = "live"
 )
+
+func pageSkipToken(messageID string) string {
+	sum := sha256.Sum256([]byte(messageID))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
+}
 
 type syncCursor struct {
 	Version           int      `json:"v"`
@@ -27,6 +35,7 @@ type syncCursor struct {
 	ArchivedIDs       []string `json:"archivedIds,omitempty"`
 	ConversationIndex int      `json:"conversationIndex,omitempty"`
 	MessageCursor     string   `json:"messageCursor,omitempty"`
+	MessagePageSkipIDs []string `json:"messagePageSkipIds,omitempty"`
 }
 
 func (c syncCursor) isArchived(conversationID string) bool {
@@ -54,8 +63,13 @@ func decodeCursor(value string) (syncCursor, error) {
 	if cursor.Phase != cursorPhaseBatch && cursor.Phase != cursorPhaseLive {
 		return syncCursor{}, errors.New("cursor phase is invalid")
 	}
-	if len(cursor.ConversationIDs) > maxCursorConversationIDs || len(cursor.ArchivedIDs) > maxCursorConversationIDs || cursor.ConversationIndex < 0 || cursor.ConversationIndex > len(cursor.ConversationIDs) {
+	if len(cursor.ConversationIDs) > maxCursorConversationIDs || len(cursor.ArchivedIDs) > maxCursorConversationIDs || cursor.ConversationIndex < 0 || cursor.ConversationIndex > len(cursor.ConversationIDs) || len(cursor.MessagePageSkipIDs) > maxCursorPageSkipIDs {
 		return syncCursor{}, errors.New("cursor position is invalid")
+	}
+	for _, id := range cursor.MessagePageSkipIDs {
+		if id == "" || len(id) > maxCursorSkipIDLen {
+			return syncCursor{}, errors.New("cursor position is invalid")
+		}
 	}
 	return cursor, nil
 }

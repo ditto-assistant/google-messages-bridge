@@ -26,6 +26,7 @@ type sendAttachment struct {
 	Name        string `json:"name"`
 	ContentType string `json:"contentType,omitempty"`
 	Data        string `json:"data"`
+	rawBytes    []byte
 }
 
 type rawMessage struct {
@@ -47,11 +48,12 @@ type rawMessage struct {
 // bounded history pages. Listing a thread must not depend on how much message
 // history happened to fit in the current sync batch.
 type conversationThread struct {
-	LastMessageAt time.Time `json:"lastMessageAt"`
-	ThreadID      string    `json:"threadId"`
-	ThreadName    string    `json:"threadName"`
-	ThreadKind    string    `json:"threadKind"`
-	Archived      bool      `json:"archived,omitempty"`
+	LastMessageAt       time.Time `json:"lastMessageAt"`
+	ThreadID            string    `json:"threadId"`
+	ThreadName          string    `json:"threadName"`
+	ThreadKind          string    `json:"threadKind"`
+	Archived            bool      `json:"archived"`
+	authoritativeStatus bool
 }
 
 type pairingMethod string

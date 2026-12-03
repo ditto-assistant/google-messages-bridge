@@ -66,6 +66,11 @@ func loadListenConfig(getenv func(string) string) (listenConfig, error) {
 // Close terminates all active pairing flows and cached Google Messages sessions
 // and prevents late in-flight handlers from inserting new resources after shutdown.
 func (s *server) Close() {
+	s.stopOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
 	s.flowsMu.Lock()
 	s.flowsClosed = true
 	flows := make([]*pairFlow, 0, len(s.flows))

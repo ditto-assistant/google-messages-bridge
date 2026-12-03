@@ -1183,14 +1183,18 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			droppedSpam++
 			cursor.ConversationIndex++
 			cursor.MessageCursor = ""
-			cursor.MessagePageOffset = 0
+			cursor.MessagePageSkipIDs = nil
 			continue
 		}
 		messageCursor, err := decodeMessageCursor(cursor.MessageCursor)
 		if err != nil {
 			return nil, threads, cursor, err
 		}
-		count := int64(min(messagePageSize, limit-len(messages)+cursor.MessagePageOffset))
+		skipSet := make(map[string]struct{}, len(cursor.MessagePageSkipIDs))
+		for _, id := range cursor.MessagePageSkipIDs {
+			skipSet[id] = struct{}{}
+		}
+		count := int64(min(messagePageSize, limit-len(messages)+len(skipSet)))
 		response, err := s.client.FetchMessages(ctx, conversationID, count, messageCursor)
 		if err != nil {
 			return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", conversationID, err))
@@ -1199,7 +1203,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		oldestReached := false
 		hitLimitMidPage := false
 		rawPage := response.GetMessages()
-		qualifyingOnPage := 0
+		deliveredOnPage := make([]string, 0, len(rawPage))
 		for i, message := range rawPage {
 			if message.GetTimestamp() < cursor.SinceMicros {
 				oldestReached = true
@@ -1209,8 +1213,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			if !ok {
 				continue
 			}
-			qualifyingOnPage++
-			if qualifyingOnPage <= cursor.MessagePageOffset {
+			if _, skipped := skipSet[normalized.MessageID]; skipped {
 				continue
 			}
 			if _, duplicate := seen[normalized.MessageID]; duplicate {
@@ -1218,26 +1221,39 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			}
 			seen[normalized.MessageID] = struct{}{}
 			messages = append(messages, normalized)
+			deliveredOnPage = append(deliveredOnPage, normalized.MessageID)
 			if len(messages) == limit {
 				for _, rem := range rawPage[i+1:] {
 					if rem.GetTimestamp() < cursor.SinceMicros {
 						continue
 					}
-					if _, remOK := normalizeMessage(rem, conversation, archived); remOK {
-						hitLimitMidPage = true
-						break
+					remNorm, remOK := normalizeMessage(rem, conversation, archived)
+					if !remOK {
+						continue
 					}
+					if _, skipped := skipSet[remNorm.MessageID]; skipped {
+						continue
+					}
+					if _, dup := seen[remNorm.MessageID]; dup {
+						continue
+					}
+					hitLimitMidPage = true
+					break
 				}
 				break
 			}
 		}
-		if hitLimitMidPage {
-			// Keep cursor.MessageCursor at the start of this page and record the
-			// within-page offset so the next sync resumes cleanly at the unread tail.
-			cursor.MessagePageOffset = qualifyingOnPage
+		if hitLimitMidPage && len(cursor.MessagePageSkipIDs)+len(deliveredOnPage) <= maxCursorPageSkipIDs {
+			// Keep cursor.MessageCursor at the start of this page and record the exact
+			// delivered message IDs so the next sync resumes cleanly even if messages
+			// are inserted at the head or deleted from the page between syncs.
+			nextSkip := make([]string, 0, len(cursor.MessagePageSkipIDs)+len(deliveredOnPage))
+			nextSkip = append(nextSkip, cursor.MessagePageSkipIDs...)
+			nextSkip = append(nextSkip, deliveredOnPage...)
+			cursor.MessagePageSkipIDs = nextSkip
 			break
 		}
-		cursor.MessagePageOffset = 0
+		cursor.MessagePageSkipIDs = nil
 
 		nextMessageCursor, hasMore, err := encodeMessageCursor(response.GetCursor())
 		if err != nil {
@@ -1252,7 +1268,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		}
 		cursor.ConversationIndex++
 		cursor.MessageCursor = ""
-		cursor.MessagePageOffset = 0
+		cursor.MessagePageSkipIDs = nil
 	}
 	s.logger.Info().
 		Int("listed_conversations", len(conversations)).

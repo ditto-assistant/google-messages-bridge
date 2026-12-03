@@ -13,6 +13,8 @@ const (
 	cursorVersion            = 1
 	maxCursorBytes           = 64 << 10
 	maxCursorConversationIDs = 200
+	maxCursorPageSkipIDs     = 500
+	maxCursorSkipIDLen       = 256
 	cursorPhaseBatch         = "batch"
 	cursorPhaseLive          = "live"
 )
@@ -27,7 +29,7 @@ type syncCursor struct {
 	ArchivedIDs       []string `json:"archivedIds,omitempty"`
 	ConversationIndex int      `json:"conversationIndex,omitempty"`
 	MessageCursor     string   `json:"messageCursor,omitempty"`
-	MessagePageOffset int      `json:"messagePageOffset,omitempty"`
+	MessagePageSkipIDs []string `json:"messagePageSkipIds,omitempty"`
 }
 
 func (c syncCursor) isArchived(conversationID string) bool {
@@ -55,8 +57,13 @@ func decodeCursor(value string) (syncCursor, error) {
 	if cursor.Phase != cursorPhaseBatch && cursor.Phase != cursorPhaseLive {
 		return syncCursor{}, errors.New("cursor phase is invalid")
 	}
-	if len(cursor.ConversationIDs) > maxCursorConversationIDs || len(cursor.ArchivedIDs) > maxCursorConversationIDs || cursor.ConversationIndex < 0 || cursor.ConversationIndex > len(cursor.ConversationIDs) || cursor.MessagePageOffset < 0 {
+	if len(cursor.ConversationIDs) > maxCursorConversationIDs || len(cursor.ArchivedIDs) > maxCursorConversationIDs || cursor.ConversationIndex < 0 || cursor.ConversationIndex > len(cursor.ConversationIDs) || len(cursor.MessagePageSkipIDs) > maxCursorPageSkipIDs {
 		return syncCursor{}, errors.New("cursor position is invalid")
+	}
+	for _, id := range cursor.MessagePageSkipIDs {
+		if id == "" || len(id) > maxCursorSkipIDLen {
+			return syncCursor{}, errors.New("cursor position is invalid")
+		}
 	}
 	return cursor, nil
 }

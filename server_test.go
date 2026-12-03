@@ -541,6 +541,39 @@ func TestGetSessionCancelsOpenAndWakesWaitersOnClose(t *testing.T) {
 	}
 }
 
+type panickingProtocol struct {
+	countingProtocol
+	panicOnce atomic.Bool
+}
+
+func (p *panickingProtocol) OpenSession(ctx context.Context, opaque string) (bridgeSession, error) {
+	if p.panicOnce.CompareAndSwap(true, false) {
+		panic("boom during OpenSession")
+	}
+	return p.countingProtocol.OpenSession(ctx, opaque)
+}
+
+func TestGetSessionRecoversOpenSessionPanicWithoutWedgingKey(t *testing.T) {
+	proto := &panickingProtocol{}
+	proto.panicOnce.Store(true)
+	srv, err := newServer(testToken, proto, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	if _, err := srv.getSession(context.Background(), "panic-opaque"); err == nil {
+		t.Fatal("expected error from panicking OpenSession")
+	}
+	// A subsequent call for the same key must succeed promptly (not wedge on a stuck opening entry).
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	sess, err := srv.getSession(ctx, "panic-opaque")
+	if err != nil || sess == nil {
+		t.Fatalf("subsequent getSession after panic = (%v, %v), want live session", sess, err)
+	}
+}
+
 func TestConversationThreadAlwaysSerializesArchivedField(t *testing.T) {
 	raw, err := json.Marshal(conversationThread{
 		LastMessageAt: time.Unix(10, 0).UTC(),

@@ -999,8 +999,8 @@ func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *tes
 	if len(msgs2) != 2 {
 		t.Fatalf("len(msgs2) = %d, want 2", len(msgs2))
 	}
-	if cur2.MessageCursor != "" || len(cur2.MessagePageSkipIDs) != 1 || cur2.MessagePageSkipIDs[0] != "m-1" {
-		t.Fatalf("cur2 = (%q, skip=%v), want (\"\", [m-1])", cur2.MessageCursor, cur2.MessagePageSkipIDs)
+	if cur2.MessageCursor != "" || len(cur2.MessagePageSkipIDs) != 1 || cur2.MessagePageSkipIDs[0] != pageSkipToken("m-1") {
+		t.Fatalf("cur2 = (%q, skip=%v), want (\"\", [%s])", cur2.MessageCursor, cur2.MessagePageSkipIDs, pageSkipToken("m-1"))
 	}
 	// Simulate a shifted page where a brand-new message m-0 arrived at the front AND m-1 was deleted:
 	// follow-up sync must deliver BOTH m-0 and m-2 without skipping either, then page 2 (m-3).

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,10 +15,15 @@ const (
 	maxCursorBytes           = 64 << 10
 	maxCursorConversationIDs = 200
 	maxCursorPageSkipIDs     = 500
-	maxCursorSkipIDLen       = 256
+	maxCursorSkipIDLen       = 32
 	cursorPhaseBatch         = "batch"
 	cursorPhaseLive          = "live"
 )
+
+func pageSkipToken(messageID string) string {
+	sum := sha256.Sum256([]byte(messageID))
+	return base64.RawURLEncoding.EncodeToString(sum[:16])
+}
 
 type syncCursor struct {
 	Version           int      `json:"v"`

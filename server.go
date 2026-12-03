@@ -554,7 +554,16 @@ func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, 
 			case <-openCtx.Done():
 			}
 		}()
-		opened, err := s.protocol.OpenSession(openCtx, opaque)
+		var opened bridgeSession
+		var err error
+		func() {
+			defer func() {
+				if recover() != nil {
+					err = errors.New("session opener panicked")
+				}
+			}()
+			opened, err = s.protocol.OpenSession(openCtx, opaque)
+		}()
 		cancel()
 		<-stopWatchDone
 

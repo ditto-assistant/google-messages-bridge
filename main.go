@@ -44,10 +44,3 @@ func newLogger() zerolog.Logger {
 	zerolog.SetGlobalLevel(level)
 	return zerolog.New(os.Stdout).With().Timestamp().Str("service", "google-messages-bridge").Logger()
 }
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}

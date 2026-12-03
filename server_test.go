@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -398,6 +400,107 @@ func TestMediaDownloadAndSendAttachments(t *testing.T) {
 	})
 	if badAtt.Code != http.StatusBadRequest {
 		t.Fatalf("malformed base64 attachment status = %d, want 400; body = %s", badAtt.Code, badAtt.Body.String())
+	}
+}
+
+type livenessFakeSession struct {
+	fakeSession
+	dead   atomic.Bool
+	closed atomic.Int32
+}
+
+func (f *livenessFakeSession) Alive() bool { return !f.dead.Load() }
+func (f *livenessFakeSession) Close()      { f.closed.Add(1) }
+
+type countingProtocol struct {
+	mu       sync.Mutex
+	opens    atomic.Int32
+	gate     chan struct{}
+	sessions []*livenessFakeSession
+}
+
+func (p *countingProtocol) StartPairing(context.Context, pairingMethod, map[string]string) (pairing, error) {
+	return &fakePairing{}, nil
+}
+
+func (p *countingProtocol) OpenSession(context.Context, string) (bridgeSession, error) {
+	p.opens.Add(1)
+	if p.gate != nil {
+		<-p.gate
+	}
+	sess := &livenessFakeSession{}
+	p.mu.Lock()
+	p.sessions = append(p.sessions, sess)
+	p.mu.Unlock()
+	return sess, nil
+}
+
+func TestGetSessionCoalescesConcurrentOpensAndEvictsDeadSessions(t *testing.T) {
+	proto := &countingProtocol{gate: make(chan struct{})}
+	srv, err := newServer(testToken, proto, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// 4 concurrent callers for the same uncached session must share ONE OpenSession.
+	const callers = 4
+	results := make([]bridgeSession, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := range callers {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = srv.getSession(context.Background(), "same-opaque")
+		}(i)
+	}
+	time.Sleep(25 * time.Millisecond)
+	close(proto.gate)
+	wg.Wait()
+
+	if got := proto.opens.Load(); got != 1 {
+		t.Fatalf("OpenSession calls = %d, want 1", got)
+	}
+	for i := range callers {
+		if errs[i] != nil || results[i] != results[0] {
+			t.Fatalf("caller %d got (%v, %v), want shared session", i, results[i], errs[i])
+		}
+	}
+
+	// Marking the cached session dead must evict, close, and reopen on next call.
+	first := results[0].(*livenessFakeSession)
+	first.dead.Store(true)
+	proto.gate = nil
+
+	reopened, err := srv.getSession(context.Background(), "same-opaque")
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	if reopened == first {
+		t.Fatal("expected a newly opened session after marking previous session dead")
+	}
+	if first.closed.Load() != 1 {
+		t.Fatalf("dead session closed count = %d, want 1", first.closed.Load())
+	}
+	if got := proto.opens.Load(); got != 2 {
+		t.Fatalf("OpenSession calls after evict = %d, want 2", got)
+	}
+}
+
+func TestConversationThreadAlwaysSerializesArchivedField(t *testing.T) {
+	raw, err := json.Marshal(conversationThread{
+		LastMessageAt: time.Unix(10, 0).UTC(),
+		ThreadID:      "conv-1",
+		ThreadName:    "Active",
+		ThreadKind:    "dm",
+		Archived:      false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"archived":false`) {
+		t.Fatalf("expected explicit archived:false in JSON, got %s", raw)
 	}
 }
 

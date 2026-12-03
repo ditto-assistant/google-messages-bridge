@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,6 +45,7 @@ const (
 	maxBatchFreshInboxChecks = 3
 	maxLiveBufferedMessages  = 500
 	maxLiveBufferedThreads   = 200
+	maxConvCacheEntries      = 500
 	maxOpaqueSessionBytes    = 1 << 20
 	defaultRateLimitRetry    = 60 * time.Second
 	minRateLimitRetry        = 15 * time.Second
@@ -311,6 +313,7 @@ type gmSyncClient interface {
 type cachedConversation struct {
 	conv     *gmproto.Conversation
 	archived bool
+	seq      uint64
 }
 
 type libGMSession struct {
@@ -319,11 +322,17 @@ type libGMSession struct {
 	logger zerolog.Logger
 	mu     sync.Mutex
 	once   sync.Once
+	dead   atomic.Bool
 
 	liveMu       sync.Mutex
 	liveMessages map[string]rawMessage
 	liveThreads  map[string]conversationThread
 	convCache    map[string]cachedConversation
+	convCacheSeq uint64
+}
+
+func (s *libGMSession) Alive() bool {
+	return !s.dead.Load()
 }
 
 type gmSessionClient interface {
@@ -404,6 +413,12 @@ func (p *libGMProtocol) OpenSession(ctx context.Context, opaque string) (bridgeS
 
 func (s *libGMSession) handleLiveEvent(event any) {
 	switch value := event.(type) {
+	case *events.ListenFatalError:
+		s.dead.Store(true)
+		if value != nil && value.Error != nil {
+			s.logger.Warn().Err(value.Error).Msg("Google Messages listener encountered fatal error; marking session dead")
+		}
+		return
 	case *gmproto.Conversation:
 		if value == nil {
 			return
@@ -420,11 +435,9 @@ func (s *libGMSession) handleLiveEvent(event any) {
 			return
 		}
 		archived := isArchivedConversation(value, gmproto.ListConversationsRequest_UNKNOWN)
-		if s.convCache == nil {
-			s.convCache = make(map[string]cachedConversation)
-		}
-		s.convCache[rawID] = cachedConversation{conv: value, archived: archived}
+		s.putConvCacheLocked(rawID, value, archived)
 		if thread, ok := normalizeConversation(value, archived); ok {
+			thread.authoritativeStatus = true
 			if s.liveThreads == nil {
 				s.liveThreads = make(map[string]conversationThread)
 			}
@@ -443,12 +456,14 @@ func (s *libGMSession) handleLiveEvent(event any) {
 		defer s.liveMu.Unlock()
 		var conv *gmproto.Conversation
 		var archived bool
+		var authoritative bool
 		if cached, ok := s.convCache[convID]; ok {
 			if isSpamOrDeletedConversation(cached.conv) {
 				return
 			}
 			conv = cached.conv
 			archived = cached.archived
+			authoritative = true
 		} else {
 			conv = &gmproto.Conversation{ConversationID: convID}
 		}
@@ -471,11 +486,12 @@ func (s *libGMSession) handleLiveEvent(event any) {
 				s.liveThreads = make(map[string]conversationThread)
 			}
 			s.liveThreads[convID] = conversationThread{
-				LastMessageAt: normalized.Timestamp,
-				ThreadID:      convID,
-				ThreadName:    normalized.ThreadName,
-				ThreadKind:    normalized.ThreadKind,
-				Archived:      normalized.ThreadArchived,
+				LastMessageAt:       normalized.Timestamp,
+				ThreadID:            convID,
+				ThreadName:          normalized.ThreadName,
+				ThreadKind:          normalized.ThreadKind,
+				Archived:            normalized.ThreadArchived,
+				authoritativeStatus: authoritative,
 			}
 			s.trimLiveThreadsLocked()
 		}
@@ -535,17 +551,38 @@ func (s *libGMSession) trimLiveThreadsLocked() {
 	}
 }
 
+func (s *libGMSession) putConvCacheLocked(id string, conv *gmproto.Conversation, archived bool) {
+	if s.convCache == nil {
+		s.convCache = make(map[string]cachedConversation)
+	}
+	s.convCacheSeq++
+	s.convCache[id] = cachedConversation{conv: conv, archived: archived, seq: s.convCacheSeq}
+	for len(s.convCache) > maxConvCacheEntries {
+		var oldestID string
+		var oldestSeq uint64
+		first := true
+		for k, entry := range s.convCache {
+			if first || entry.seq < oldestSeq || (entry.seq == oldestSeq && k < oldestID) {
+				oldestID = k
+				oldestSeq = entry.seq
+				first = false
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.convCache, oldestID)
+	}
+}
+
 func (s *libGMSession) cacheConversations(byID map[string]*gmproto.Conversation, archivedByID map[string]bool) {
 	if len(byID) == 0 {
 		return
 	}
 	s.liveMu.Lock()
 	defer s.liveMu.Unlock()
-	if s.convCache == nil {
-		s.convCache = make(map[string]cachedConversation, len(byID))
-	}
 	for id, conv := range byID {
-		s.convCache[id] = cachedConversation{conv: conv, archived: archivedByID[id]}
+		s.putConvCacheLocked(id, conv, archivedByID[id])
 	}
 }
 
@@ -562,10 +599,7 @@ func (s *libGMSession) putCachedConversation(threadID string, conv *gmproto.Conv
 	}
 	s.liveMu.Lock()
 	defer s.liveMu.Unlock()
-	if s.convCache == nil {
-		s.convCache = make(map[string]cachedConversation)
-	}
-	s.convCache[threadID] = cachedConversation{conv: conv, archived: archived}
+	s.putConvCacheLocked(threadID, conv, archived)
 }
 
 // peekLiveEvents returns a snapshot of up to limit buffered live messages and
@@ -646,6 +680,9 @@ func mergeThreads(base []conversationThread, live []conversationThread) []conver
 			if strings.TrimSpace(lt.ThreadName) != "" && (strings.TrimSpace(out[idx].ThreadName) == "" || out[idx].ThreadName == out[idx].ThreadID) {
 				out[idx].ThreadName = lt.ThreadName
 			}
+			if lt.authoritativeStatus {
+				out[idx].Archived = lt.Archived
+			}
 			continue
 		}
 		byID[lt.ThreadID] = len(out)
@@ -661,6 +698,7 @@ func mergeThreads(base []conversationThread, live []conversationThread) []conver
 }
 
 func (s *libGMSession) Close() {
+	s.dead.Store(true)
 	s.once.Do(func() {
 		s.client.Disconnect()
 		if s.cancel != nil {
@@ -1074,15 +1112,18 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 
 	messages := make([]rawMessage, 0, limit)
 	seen := make(map[string]struct{}, limit)
+	deliveredLive := make([]rawMessage, 0, len(liveMsgs))
 	for _, msg := range liveMsgs {
 		if len(messages) >= limit {
 			break
 		}
 		if _, dup := seen[msg.MessageID]; dup {
+			deliveredLive = append(deliveredLive, msg)
 			continue
 		}
 		seen[msg.MessageID] = struct{}{}
 		messages = append(messages, msg)
+		deliveredLive = append(deliveredLive, msg)
 	}
 
 	protocolCalls := 0
@@ -1155,7 +1196,9 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		}
 		protocolCalls++
 		oldestReached := false
-		for _, message := range response.GetMessages() {
+		hitLimitMidPage := false
+		rawPage := response.GetMessages()
+		for i, message := range rawPage {
 			if message.GetTimestamp() < cursor.SinceMicros {
 				oldestReached = true
 				continue
@@ -1170,15 +1213,26 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			seen[normalized.MessageID] = struct{}{}
 			messages = append(messages, normalized)
 			if len(messages) == limit {
+				for _, rem := range rawPage[i+1:] {
+					if rem.GetTimestamp() >= cursor.SinceMicros {
+						hitLimitMidPage = true
+						break
+					}
+				}
 				break
 			}
+		}
+		if hitLimitMidPage {
+			// Keep cursor.MessageCursor at the start of this page so the next sync
+			// delivers the unread tail without skipping messages.
+			break
 		}
 
 		nextMessageCursor, hasMore, err := encodeMessageCursor(response.GetCursor())
 		if err != nil {
 			return nil, threads, cursor, err
 		}
-		if hasMore && !oldestReached {
+		if hasMore && !oldestReached && len(rawPage) > 0 && nextMessageCursor != cursor.MessageCursor {
 			cursor.MessageCursor = nextMessageCursor
 			if len(messages) == limit || protocolCalls >= maxProtocolCallsPerSync {
 				break
@@ -1198,7 +1252,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		Msg("prepared Google Messages sync catalog")
 
 	sortRawMessages(messages)
-	s.ackLiveEvents(liveMsgs, liveThreads)
+	s.ackLiveEvents(deliveredLive, liveThreads)
 	if cursor.ConversationIndex >= len(cursor.ConversationIDs) {
 		cursor = syncCursor{Version: cursorVersion, Phase: cursorPhaseLive, AfterMicros: cursor.HighWaterMicros}
 	}
@@ -1322,9 +1376,13 @@ func (s *libGMSession) Send(ctx context.Context, threadID, text string, attachme
 	decoded := make([]decodedAttachment, 0, len(attachments))
 	var totalBytes int
 	for _, att := range attachments {
-		rawBytes, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(att.Data))
-		if decErr != nil || len(rawBytes) == 0 {
-			return rawMessage{}, errors.New("attachment data must be non-empty base64")
+		rawBytes := att.rawBytes
+		if len(rawBytes) == 0 {
+			var decErr error
+			rawBytes, decErr = base64.StdEncoding.DecodeString(strings.TrimSpace(att.Data))
+			if decErr != nil || len(rawBytes) == 0 {
+				return rawMessage{}, errors.New("attachment data must be non-empty base64")
+			}
 		}
 		if len(rawBytes) > maxSendAttachmentBytes {
 			return rawMessage{}, errors.New("attachment exceeds maximum 10 MiB upload limit")
@@ -1378,12 +1436,9 @@ func (s *libGMSession) Send(ctx context.Context, threadID, text string, attachme
 		return rawMessage{}, errors.New("text or attachment is required")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.client == nil {
-		return rawMessage{}, errors.New("session is closed")
-	}
-	conversation, err := s.client.GetConversation(ctx, threadID)
+	// Fetch conversation metadata outside s.mu so slow network RPCs never stall
+	// concurrent Sync or FetchThreadMessages calls.
+	conversation, err := client.GetConversation(ctx, threadID)
 	if err != nil {
 		return rawMessage{}, classifyRateLimit(fmt.Errorf("get conversation: %w", err))
 	}
@@ -1398,6 +1453,11 @@ func (s *libGMSession) Send(ctx context.Context, threadID, text string, attachme
 		},
 		SIMPayload: sim,
 		TmpID:      tmpID,
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.client == nil {
+		return rawMessage{}, errors.New("session is closed")
 	}
 	response, err := s.client.SendMessage(ctx, payload)
 	if err != nil {

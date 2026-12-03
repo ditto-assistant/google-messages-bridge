@@ -45,9 +45,11 @@ the signing job skips cleanly without failing the release workflow. Published
 (non-draft) releases are immutable and never clobbered on re-runs, and manual
 dispatches are restricted to `refs/heads/main` and bound to `--target "$GITHUB_SHA"`.
 
-`GET /health` is unauthenticated and contains no account data. The three
-authenticated endpoints are `POST /v1/connect`, `POST /v1/sync`, and
-`POST /v1/send`; their wire format is documented in Ditto backend's
+`GET /health` is unauthenticated and contains no account data. The five
+authenticated endpoints are `POST /v1/connect`, `POST /v1/sync`,
+`POST /v1/thread-messages`, `POST /v1/send` (supports up to 5 attachments,
+10 MiB each / 25 MiB total), and `POST /v1/media/download` (25 MiB cap); their
+wire format is documented in Ditto backend's
 `docs/google-messages-bridge-api.md`.
 
 ## Local development

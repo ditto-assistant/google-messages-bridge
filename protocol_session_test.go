@@ -881,3 +881,124 @@ func TestClassifyRateLimitIgnoresGenericPhrases(t *testing.T) {
 		}
 	}
 }
+
+func TestLibGMSessionFatalEventMarksDeadAndConvCacheBounded(t *testing.T) {
+	sess := &libGMSession{client: &fakeGMSyncClient{}, logger: zerolog.Nop()}
+	if !sess.Alive() {
+		t.Fatal("fresh session should be alive")
+	}
+	sess.handleLiveEvent(&events.ListenFatalError{Error: errors.New("tachyon dead")})
+	if sess.Alive() {
+		t.Fatal("session must report Alive()=false after ListenFatalError")
+	}
+
+	// Verify convCache stays bounded at maxConvCacheEntries.
+	for i := range maxConvCacheEntries + 50 {
+		id := fmt.Sprintf("conv-%d", i)
+		sess.putCachedConversation(id, &gmproto.Conversation{ConversationID: id}, false)
+	}
+	sess.liveMu.Lock()
+	cacheLen := len(sess.convCache)
+	sess.liveMu.Unlock()
+	if cacheLen > maxConvCacheEntries {
+		t.Fatalf("convCache len = %d, want <= %d", cacheLen, maxConvCacheEntries)
+	}
+}
+
+func TestMergeThreadsPropagatesAuthoritativeArchiveTransitions(t *testing.T) {
+	t1 := time.Unix(100, 0).UTC()
+	t2 := time.Unix(200, 0).UTC()
+	base := []conversationThread{
+		{ThreadID: "c1", ThreadName: "Alice", ThreadKind: "dm", LastMessageAt: t1, Archived: false},
+		{ThreadID: "c2", ThreadName: "Bob", ThreadKind: "dm", LastMessageAt: t1, Archived: true},
+	}
+	live := []conversationThread{
+		{ThreadID: "c1", ThreadName: "Alice", ThreadKind: "dm", LastMessageAt: t2, Archived: true, authoritativeStatus: true},
+		{ThreadID: "c2", ThreadName: "Bob", ThreadKind: "dm", LastMessageAt: t2, Archived: false, authoritativeStatus: false},
+	}
+	merged := mergeThreads(base, live)
+	byID := make(map[string]conversationThread, len(merged))
+	for _, th := range merged {
+		byID[th.ThreadID] = th
+	}
+	if !byID["c1"].Archived {
+		t.Fatal("expected authoritative live archive transition to set c1.Archived=true")
+	}
+	if !byID["c2"].Archived {
+		t.Fatal("expected non-authoritative live message event not to clobber c2.Archived=true")
+	}
+}
+
+func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *testing.T) {
+	now := time.Now().UTC()
+	conv := &gmproto.Conversation{
+		ConversationID:       "conv-1",
+		Name:                 "Alex",
+		LastMessageTimestamp: now.UnixMicro(),
+		Status:               gmproto.ConversationStatus_ACTIVE,
+	}
+	fake := &fakeGMSyncClient{
+		byFolder: map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation{
+			gmproto.ListConversationsRequest_INBOX: {conv},
+		},
+		messages: map[string][]*gmproto.Message{
+			"conv-1": {
+				{MessageID: "m-1", ConversationID: "conv-1", Timestamp: now.Add(-1 * time.Minute).UnixMicro(), MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "one"}}}}},
+				{MessageID: "m-2", ConversationID: "conv-1", Timestamp: now.Add(-2 * time.Minute).UnixMicro(), MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "two"}}}}},
+			},
+		},
+		cursors: map[string]*gmproto.Cursor{
+			"conv-1": {LastItemID: "cursor-next"},
+		},
+	}
+	sess := &libGMSession{client: fake, logger: zerolog.Nop()}
+	sess.liveMessages = map[string]rawMessage{
+		"live-1": {MessageID: "live-1", ThreadID: "conv-1", Timestamp: now.Add(-10 * time.Second), Text: "l1"},
+		"live-2": {MessageID: "live-2", ThreadID: "conv-1", Timestamp: now.Add(-5 * time.Second), Text: "l2"},
+	}
+
+	// 1. With limit=1, only 1 live message can be delivered; the other must NOT be acked/dropped.
+	msgs, _, cur1, err := sess.Sync(context.Background(), syncCursor{}, nil, 1, syncModeDefault)
+	if err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("len(msgs) = %d, want 1", len(msgs))
+	}
+	sess.liveMu.Lock()
+	remaining := len(sess.liveMessages)
+	sess.liveMu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("remaining live messages = %d, want 1 (undelivered live message was dropped)", remaining)
+	}
+
+	// 2. Mid-page limit hit (2 messages on page, limit=1 remaining after draining the 2nd live msg):
+	// cursor.MessageCursor must NOT advance past the unread tail of the page.
+	msgs2, _, cur2, err := sess.Sync(context.Background(), cur1, nil, 2, syncModeDefault)
+	if err != nil {
+		t.Fatalf("Sync 2 failed: %v", err)
+	}
+	if len(msgs2) != 2 {
+		t.Fatalf("len(msgs2) = %d, want 2", len(msgs2))
+	}
+	if cur2.MessageCursor != "" {
+		t.Fatalf("cur2.MessageCursor = %q, want empty (must not advance past unread page tail)", cur2.MessageCursor)
+	}
+
+	// 3. Stuck cursor (server returns the same cursor twice) must advance out instead of looping 20 times.
+	stuckCalls := 0
+	fake.fetchFn = func(_ string, _ int64, cur *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+		stuckCalls++
+		return &gmproto.ListMessagesResponse{
+			Messages: fake.messages["conv-1"],
+			Cursor:   &gmproto.Cursor{LastItemID: "stuck-id"},
+		}, nil
+	}
+	_, _, _, err = sess.Sync(context.Background(), syncCursor{}, nil, 50, syncModeDefault)
+	if err != nil {
+		t.Fatalf("stuck cursor Sync failed: %v", err)
+	}
+	if stuckCalls > 2 {
+		t.Fatalf("stuck cursor caused %d FetchMessages calls, want <= 2", stuckCalls)
+	}
+}

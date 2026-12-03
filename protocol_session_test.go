@@ -948,8 +948,24 @@ func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *tes
 				{MessageID: "m-2", ConversationID: "conv-1", Timestamp: now.Add(-2 * time.Minute).UnixMicro(), MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "two"}}}}},
 			},
 		},
-		cursors: map[string]*gmproto.Cursor{
-			"conv-1": {LastItemID: "cursor-next"},
+		fetchFn: func(_ string, _ int64, cur *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			if cur == nil || cur.GetLastItemID() == "" {
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						{MessageID: "m-1", ConversationID: "conv-1", Timestamp: now.Add(-1 * time.Minute).UnixMicro(), MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "one"}}}}},
+						{MessageID: "m-2", ConversationID: "conv-1", Timestamp: now.Add(-2 * time.Minute).UnixMicro(), MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "two"}}}}},
+					},
+					Cursor: &gmproto.Cursor{LastItemID: "cursor-next"},
+				}, nil
+			}
+			if cur.GetLastItemID() == "cursor-next" {
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{
+						{MessageID: "m-3", ConversationID: "conv-1", Timestamp: now.Add(-3 * time.Minute).UnixMicro(), MessageInfo: []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "three"}}}}},
+					},
+				}, nil
+			}
+			return &gmproto.ListMessagesResponse{}, nil
 		},
 	}
 	sess := &libGMSession{client: fake, logger: zerolog.Nop()}
@@ -974,7 +990,8 @@ func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *tes
 	}
 
 	// 2. Mid-page limit hit (2 messages on page, limit=1 remaining after draining the 2nd live msg):
-	// cursor.MessageCursor must NOT advance past the unread tail of the page.
+	// cursor.MessageCursor must stay on this page with MessagePageOffset=1 so the next sync
+	// resumes at the unread tail (m-2) without replaying m-1.
 	msgs2, _, cur2, err := sess.Sync(context.Background(), cur1, nil, 2, syncModeDefault)
 	if err != nil {
 		t.Fatalf("Sync 2 failed: %v", err)
@@ -982,8 +999,20 @@ func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *tes
 	if len(msgs2) != 2 {
 		t.Fatalf("len(msgs2) = %d, want 2", len(msgs2))
 	}
-	if cur2.MessageCursor != "" {
-		t.Fatalf("cur2.MessageCursor = %q, want empty (must not advance past unread page tail)", cur2.MessageCursor)
+	if cur2.MessageCursor != "" || cur2.MessagePageOffset != 1 {
+		t.Fatalf("cur2 = (%q, offset=%d), want (\"\", offset=1)", cur2.MessageCursor, cur2.MessagePageOffset)
+	}
+	// Follow-up sync must resume at offset=1, deliver m-2 (page 1 tail) and m-3 (page 2)
+	// with zero duplicate delivery of m-1, and clear MessagePageOffset.
+	msgs3, _, cur3, err := sess.Sync(context.Background(), cur2, nil, 2, syncModeDefault)
+	if err != nil {
+		t.Fatalf("Sync 3 failed: %v", err)
+	}
+	if len(msgs3) != 2 || msgs3[0].MessageID != "m-3" || msgs3[1].MessageID != "m-2" {
+		t.Fatalf("msgs3 = %+v, want [m-3, m-2] with no m-1 duplicate", msgs3)
+	}
+	if cur3.MessagePageOffset != 0 {
+		t.Fatalf("cur3.MessagePageOffset = %d, want 0 after finishing page", cur3.MessagePageOffset)
 	}
 
 	// 3. Stuck cursor (server returns the same cursor twice) must advance out instead of looping 20 times.

@@ -1183,13 +1183,14 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			droppedSpam++
 			cursor.ConversationIndex++
 			cursor.MessageCursor = ""
+			cursor.MessagePageOffset = 0
 			continue
 		}
 		messageCursor, err := decodeMessageCursor(cursor.MessageCursor)
 		if err != nil {
 			return nil, threads, cursor, err
 		}
-		count := int64(min(messagePageSize, limit-len(messages)))
+		count := int64(min(messagePageSize, limit-len(messages)+cursor.MessagePageOffset))
 		response, err := s.client.FetchMessages(ctx, conversationID, count, messageCursor)
 		if err != nil {
 			return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", conversationID, err))
@@ -1198,6 +1199,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		oldestReached := false
 		hitLimitMidPage := false
 		rawPage := response.GetMessages()
+		qualifyingOnPage := 0
 		for i, message := range rawPage {
 			if message.GetTimestamp() < cursor.SinceMicros {
 				oldestReached = true
@@ -1207,6 +1209,10 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			if !ok {
 				continue
 			}
+			qualifyingOnPage++
+			if qualifyingOnPage <= cursor.MessagePageOffset {
+				continue
+			}
 			if _, duplicate := seen[normalized.MessageID]; duplicate {
 				continue
 			}
@@ -1214,7 +1220,10 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			messages = append(messages, normalized)
 			if len(messages) == limit {
 				for _, rem := range rawPage[i+1:] {
-					if rem.GetTimestamp() >= cursor.SinceMicros {
+					if rem.GetTimestamp() < cursor.SinceMicros {
+						continue
+					}
+					if _, remOK := normalizeMessage(rem, conversation, archived); remOK {
 						hitLimitMidPage = true
 						break
 					}
@@ -1223,10 +1232,12 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			}
 		}
 		if hitLimitMidPage {
-			// Keep cursor.MessageCursor at the start of this page so the next sync
-			// delivers the unread tail without skipping messages.
+			// Keep cursor.MessageCursor at the start of this page and record the
+			// within-page offset so the next sync resumes cleanly at the unread tail.
+			cursor.MessagePageOffset = qualifyingOnPage
 			break
 		}
+		cursor.MessagePageOffset = 0
 
 		nextMessageCursor, hasMore, err := encodeMessageCursor(response.GetCursor())
 		if err != nil {
@@ -1241,6 +1252,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		}
 		cursor.ConversationIndex++
 		cursor.MessageCursor = ""
+		cursor.MessagePageOffset = 0
 	}
 	s.logger.Info().
 		Int("listed_conversations", len(conversations)).

@@ -321,8 +321,12 @@ type libGMSession struct {
 	cancel context.CancelFunc
 	logger zerolog.Logger
 	mu     sync.Mutex
+	syncMu sync.Mutex
 	once   sync.Once
 	dead   atomic.Bool
+
+	activeThreadFetches atomic.Int32
+	listedOnce          bool
 
 	liveMu       sync.Mutex
 	liveMessages map[string]rawMessage
@@ -709,10 +713,15 @@ func (s *libGMSession) Close() {
 
 // FetchThreadMessages fetches a single page of messages for one conversation on
 // demand (no 30-day history cutoff), used when a user taps a conversation or
-// scrolls up for older history.
+// scrolls up for older history. Runs outside syncMu so background sync never
+// stalls a user-opened conversation.
 func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCursor string, limit int) ([]rawMessage, *conversationThread, string, bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return nil, nil, "", false, errors.New("session is closed")
+	}
 
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
@@ -729,31 +738,56 @@ func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCur
 		return nil, nil, "", false, err
 	}
 
+	s.activeThreadFetches.Add(1)
+	defer s.activeThreadFetches.Add(-1)
+
 	var conv *gmproto.Conversation
 	var archived bool
+	var response *gmproto.ListMessagesResponse
 	if cached, ok := s.getCachedConversation(threadID); ok && cached.conv != nil {
 		conv = cached.conv
 		archived = cached.archived
-	} else {
-		conv, err = s.client.GetConversation(ctx, threadID)
+		if isSpamOrDeletedConversation(conv) {
+			return []rawMessage{}, nil, "", false, nil
+		}
+		response, err = client.FetchMessages(ctx, threadID, int64(limit), messageCursor)
 		if err != nil {
-			return nil, nil, "", false, classifyRateLimit(fmt.Errorf("get conversation %s: %w", threadID, err))
+			return nil, nil, "", false, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", threadID, err))
+		}
+	} else {
+		// On a conversation-cache miss, issue GetConversation and FetchMessages
+		// concurrently so opening an uncached thread pays one phone RTT instead of two.
+		var (
+			convErr error
+			msgErr  error
+			wg      sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			conv, convErr = client.GetConversation(ctx, threadID)
+		}()
+		go func() {
+			defer wg.Done()
+			response, msgErr = client.FetchMessages(ctx, threadID, int64(limit), messageCursor)
+		}()
+		wg.Wait()
+		if convErr != nil {
+			return nil, nil, "", false, classifyRateLimit(fmt.Errorf("get conversation %s: %w", threadID, convErr))
 		}
 		if conv != nil {
 			archived = isArchivedConversation(conv, gmproto.ListConversationsRequest_UNKNOWN)
 			s.putCachedConversation(threadID, conv, archived)
 		}
-	}
-	if conv == nil {
-		conv = &gmproto.Conversation{ConversationID: threadID}
-	}
-	if isSpamOrDeletedConversation(conv) {
-		return []rawMessage{}, nil, "", false, nil
-	}
-
-	response, err := s.client.FetchMessages(ctx, threadID, int64(limit), messageCursor)
-	if err != nil {
-		return nil, nil, "", false, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", threadID, err))
+		if conv == nil {
+			conv = &gmproto.Conversation{ConversationID: threadID}
+		}
+		if isSpamOrDeletedConversation(conv) {
+			return []rawMessage{}, nil, "", false, nil
+		}
+		if msgErr != nil {
+			return nil, nil, "", false, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", threadID, msgErr))
+		}
 	}
 
 	messages := make([]rawMessage, 0, limit)
@@ -807,15 +841,22 @@ func (s *libGMSession) FetchThreadMessages(ctx context.Context, threadID, rawCur
 }
 
 func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.Time, limit int, mode string) ([]rawMessage, []conversationThread, syncCursor, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	client := s.client
+	s.mu.Unlock()
+	if client == nil {
+		return nil, nil, cursor, errors.New("session is closed")
+	}
 
 	nowMicros := time.Now().UTC().UnixMicro()
 
 	// Catalog-only mode: return the full contacts/conversations catalog plus any
 	// buffered live push messages without crawling message history for 200 threads.
 	if mode == syncModeCatalog {
-		conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, true)
+		conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, client, true)
 		if err != nil {
 			return nil, nil, cursor, classifyRateLimit(err)
 		}
@@ -842,7 +883,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 	// Live delta mode: list INBOX only (1 RPC instead of 2), drain live push
 	// events, and check only recently active inbox threads within a small budget.
 	if mode == syncModeLive {
-		conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, false)
+		conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, client, false)
 		if err != nil {
 			return nil, nil, cursor, classifyRateLimit(err)
 		}
@@ -917,6 +958,12 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 
 		protocolCalls := 0
 		for convIdx < len(queue) {
+			// Yield remaining live-sync fetches to any interactive user thread fetch
+			// so tapping a conversation immediately wins phone RPC bandwidth.
+			if s.activeThreadFetches.Load() > 0 {
+				allChecked = false
+				break
+			}
 			cid := queue[convIdx]
 			conversation, ok := byID[cid]
 			if !ok {
@@ -924,7 +971,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 					allChecked = false
 					break
 				}
-				fetchedConv, getErr := s.client.GetConversation(ctx, cid)
+				fetchedConv, getErr := client.GetConversation(ctx, cid)
 				if getErr != nil {
 					return nil, threads, cursor, classifyRateLimit(fmt.Errorf("get conversation %s: %w", cid, getErr))
 				}
@@ -947,13 +994,13 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 				pageCursor = decoded
 			}
 			for {
-				if len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
+				if s.activeThreadFetches.Load() > 0 || len(messages) >= limit || protocolCalls >= maxLiveProtocolCalls {
 					allChecked = false
 					resumeMsgCursor = prevEncodedCursor
 					break
 				}
 				count := int64(min(messagePageSize, limit-len(messages)))
-				response, err := s.client.FetchMessages(ctx, cid, count, pageCursor)
+				response, err := client.FetchMessages(ctx, cid, count, pageCursor)
 				if err != nil {
 					return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", cid, err))
 				}
@@ -1064,7 +1111,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		return messages, threads, cursor, nil
 	}
 
-	conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, true)
+	conversations, byID, archivedByID, droppedSpam, err := s.listConversations(ctx, client, true)
 	if err != nil {
 		return nil, nil, cursor, classifyRateLimit(err)
 	}
@@ -1137,11 +1184,11 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			if archivedByID[cid] || conversation.GetLastMessageTimestamp() <= cursor.HighWaterMicros {
 				continue
 			}
-			if freshChecked >= maxBatchFreshInboxChecks || len(messages) >= limit || protocolCalls >= maxProtocolCallsPerSync {
+			if s.activeThreadFetches.Load() > 0 || freshChecked >= maxBatchFreshInboxChecks || len(messages) >= limit || protocolCalls >= maxProtocolCallsPerSync {
 				break
 			}
 			count := int64(min(messagePageSize, limit-len(messages)))
-			response, err := s.client.FetchMessages(ctx, cid, count, nil)
+			response, err := client.FetchMessages(ctx, cid, count, nil)
 			if err != nil {
 				return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", cid, err))
 			}
@@ -1167,12 +1214,12 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 		}
 	}
 
-	for cursor.ConversationIndex < len(cursor.ConversationIDs) && len(messages) < limit && protocolCalls < maxProtocolCallsPerSync {
+	for cursor.ConversationIndex < len(cursor.ConversationIDs) && len(messages) < limit && protocolCalls < maxProtocolCallsPerSync && s.activeThreadFetches.Load() == 0 {
 		conversationID := cursor.ConversationIDs[cursor.ConversationIndex]
 		conversation := byID[conversationID]
 		archived := archivedByID[conversationID]
 		if conversation == nil {
-			conversation, err = s.client.GetConversation(ctx, conversationID)
+			conversation, err = client.GetConversation(ctx, conversationID)
 			protocolCalls++
 			if err != nil {
 				return nil, threads, cursor, classifyRateLimit(fmt.Errorf("get conversation %s: %w", conversationID, err))
@@ -1195,7 +1242,7 @@ func (s *libGMSession) Sync(ctx context.Context, cursor syncCursor, since *time.
 			skipSet[token] = struct{}{}
 		}
 		count := int64(min(messagePageSize, limit-len(messages)+len(skipSet)))
-		response, err := s.client.FetchMessages(ctx, conversationID, count, messageCursor)
+		response, err := client.FetchMessages(ctx, conversationID, count, messageCursor)
 		if err != nil {
 			return nil, threads, cursor, classifyRateLimit(fmt.Errorf("fetch messages for %s: %w", conversationID, err))
 		}
@@ -1309,26 +1356,56 @@ func buildConversationThreads(conversations []*gmproto.Conversation, archivedByI
 	return threads
 }
 
-func (s *libGMSession) listConversations(ctx context.Context, includeArchive bool) ([]*gmproto.Conversation, map[string]*gmproto.Conversation, map[string]bool, int, error) {
+func (s *libGMSession) listConversations(ctx context.Context, client gmSyncClient, includeArchive bool) ([]*gmproto.Conversation, map[string]*gmproto.Conversation, map[string]bool, int, error) {
 	folders := []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX,
 	}
 	if includeArchive {
 		folders = append(folders, gmproto.ListConversationsRequest_ARCHIVE)
 	}
+	responses := make([]*gmproto.ListConversationsResponse, len(folders))
+	if includeArchive && s.listedOnce {
+		// Once the first ListConversations call has initialized libgm's
+		// conversationsFetchedOnce flag, INBOX and ARCHIVE queries can run concurrently.
+		errs := make([]error, len(folders))
+		var wg sync.WaitGroup
+		wg.Add(len(folders))
+		for i, folder := range folders {
+			go func(idx int, f gmproto.ListConversationsRequest_Folder) {
+				defer wg.Done()
+				resp, err := client.ListConversations(ctx, &gmproto.ListConversationsRequest{
+					Count:  conversationPageSize,
+					Folder: f,
+				})
+				responses[idx] = resp
+				errs[idx] = err
+			}(i, folder)
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				return nil, nil, nil, 0, fmt.Errorf("list %s conversations: %w", folders[i].String(), err)
+			}
+		}
+	} else {
+		for i, folder := range folders {
+			resp, err := client.ListConversations(ctx, &gmproto.ListConversationsRequest{
+				Count:  conversationPageSize,
+				Folder: folder,
+			})
+			if err != nil {
+				return nil, nil, nil, 0, fmt.Errorf("list %s conversations: %w", folder.String(), err)
+			}
+			responses[i] = resp
+			s.listedOnce = true
+		}
+	}
 	seenTrimmed := make(map[string]struct{})
 	byID := make(map[string]*gmproto.Conversation)
 	archivedByID := make(map[string]bool)
 	droppedSpam := 0
-	for _, folder := range folders {
-		response, err := s.client.ListConversations(ctx, &gmproto.ListConversationsRequest{
-			Count:  conversationPageSize,
-			Folder: folder,
-		})
-		if err != nil {
-			return nil, nil, nil, 0, fmt.Errorf("list %s conversations: %w", folder.String(), err)
-		}
-		for _, conversation := range response.GetConversations() {
+	for i, folder := range folders {
+		for _, conversation := range responses[i].GetConversations() {
 			if isSpamOrDeletedConversation(conversation) {
 				droppedSpam++
 				continue
@@ -1338,7 +1415,7 @@ func (s *libGMSession) listConversations(ctx context.Context, includeArchive boo
 			if trimmedID == "" {
 				continue
 			}
-			// INBOX is queried first; never let a stale ARCHIVE listing
+			// INBOX is processed first; never let a stale ARCHIVE listing
 			// overwrite an active inbox conversation.
 			if _, exists := seenTrimmed[trimmedID]; exists {
 				continue

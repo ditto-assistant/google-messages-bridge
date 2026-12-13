@@ -171,6 +171,12 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	pair, err := s.protocol.StartPairing(pairCtx, method, cookies)
 	if err != nil {
+		if denial := pairingDenial(err); method == pairingMethodGoogle && denial != "" {
+			// Never log provider text, response bodies or the signed request.
+			s.logger.Warn().Str("error", denial).Msg("failed to start Google Messages pairing")
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": denial})
+			return
+		}
 		s.logger.Warn().Err(err).Msg("failed to start Google Messages pairing")
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": startPairingErrorMessage(err)})
 		return

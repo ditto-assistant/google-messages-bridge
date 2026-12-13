@@ -50,3 +50,19 @@ func TestGooglePairingDenial(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedVerificationDenialWithoutBody(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, util.SignInGaiaURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := events.ErrAttestationRequired
+	failure.HTTP = &events.HTTPError{Resp: &http.Response{StatusCode: http.StatusForbidden, Request: req}}
+	if got := pairingDenial(fmt.Errorf("lookup: %w", failure)); got != securityCheck {
+		t.Fatalf("typed verification denial = %q", got)
+	}
+	req.URL.Path = "/web/config"
+	if got := pairingDenial(failure); got != "" {
+		t.Fatalf("misclassified config denial = %q", got)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
@@ -17,6 +18,13 @@ const (
 // Scope the diagnosis to SignInGaia. Configuration, token refresh and
 // phone confirmation errors have different recovery paths.
 func pairingDenial(err error) string {
+	var botGuardErr libgm.BotGuardClientError
+	if errors.As(err, &botGuardErr) {
+		// The client webview could not generate the attestation token, which
+		// Google Messages pairing now requires; recovery is the same as a
+		// server-side attestation challenge.
+		return securityCheck
+	}
 	var failure events.HTTPError
 	if !errors.As(err, &failure) || failure.Resp == nil || failure.Resp.StatusCode != http.StatusForbidden {
 		return ""
@@ -25,15 +33,15 @@ func pairingDenial(err error) string {
 	if req == nil || req.URL == nil || req.URL.String() != util.SignInGaiaURL {
 		return ""
 	}
-	if requiresVerification(failure.Body) {
+	// libgm v0.2612.0 (mautrix/gmessages#195) parses ErrorClass field 2 and
+	// exposes ErrAttestationRequired; the body scan stays as a fallback for
+	// responses libgm cannot parse into that shape. Never infer this from the
+	// permission message shared with other 403s.
+	if errors.Is(err, events.ErrAttestationRequired) || requiresVerification(failure.Body) {
 		return securityCheck
 	}
 	return lookupDenied
 }
-
-// The pinned libgm drops ErrorClass field 2. Follow mautrix/gmessages#195
-// until the next stable release exposes ErrAttestationRequired. Never infer
-// this from the permission message shared with other 403s.
 func requiresVerification(body []byte) bool {
 	const tachyon = "type.googleapis.com/google.internal.communications.instantmessaging.v1.TachyonError"
 	var fields []json.RawMessage

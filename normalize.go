@@ -50,9 +50,6 @@ func normalizeConversation(conversation *gmproto.Conversation, archived bool) (c
 	}
 	lastMessageAt := time.Unix(0, 0).UTC()
 	timestamp := conversation.GetLastMessageTimestamp()
-	if timestamp <= 0 {
-		timestamp = conversation.GetUnknownTimestamp()
-	}
 	if timestamp > 0 {
 		lastMessageAt = time.UnixMicro(timestamp).UTC()
 	}

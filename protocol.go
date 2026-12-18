@@ -122,6 +122,11 @@ type libGMProtocol struct {
 }
 
 func newLibGMProtocol(logger zerolog.Logger) *libGMProtocol {
+	// libgm v0.2612.0 includes HTTP response bodies at debug and trace.
+	// Keep those out of diagnostics even when bridge debugging is enabled.
+	if logger.GetLevel() < zerolog.InfoLevel {
+		logger = logger.Level(zerolog.InfoLevel)
+	}
 	return &libGMProtocol{logger: logger}
 }
 

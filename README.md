@@ -79,3 +79,16 @@ Google has removed QR pairing for some accounts and regions; those users cannot
 use the QR-first Ditto flow until a secure first-party Google-account handoff is
 available. A normal Google OAuth token does not grant access to personal
 Messages/RCS, so the bridge does not present OAuth as if it did.
+
+### Google verification and diagnostics
+
+The bridge uses the `libgm` package from mautrix-gmessages v0.2612.0.
+It does not run the Matrix login connector. When Google requires additional
+device verification during phone lookup (403, code 49), the bridge reports
+that requirement separately from a generic lookup denial and stops. A
+successful Google account sign-in alone does not establish a paired session.
+
+The library logger is limited to info or higher because its verbose HTTP
+logs can include response bodies. Bridge pairing diagnostics use bounded
+error categories. Keep credentials, provider responses and user messages
+out of bug reports.

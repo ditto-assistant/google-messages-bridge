@@ -177,7 +177,7 @@ func (s *server) handleConnect(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": denial})
 			return
 		}
-		s.logger.Warn().Err(err).Msg("failed to start Google Messages pairing")
+		s.logger.Warn().Str("error", startPairingErrorMessage(err)).Msg("failed to start Google Messages pairing")
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": startPairingErrorMessage(err)})
 		return
 	}
@@ -217,7 +217,7 @@ func (s *server) pollPairing(w http.ResponseWriter, flowID string) {
 		s.flowsMu.Unlock()
 		flow.pairing.Close()
 		if result.err != nil || result.session == "" {
-			s.logger.Warn().Err(result.err).Msg("Google Messages pairing did not complete")
+			s.logger.Warn().Str("error", completePairingErrorMessage(result.err)).Msg("Google Messages pairing did not complete")
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": completePairingErrorMessage(result.err)})
 			return
 		}

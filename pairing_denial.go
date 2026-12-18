@@ -32,8 +32,7 @@ func pairingDenial(err error) string {
 }
 
 // Fall back to the bounded wire representation for unparsed HTTP errors.
-// Never infer
-// this from the permission message shared with other 403s.
+// Never infer this from the permission message shared with other 403s.
 func requiresVerification(body []byte) bool {
 	const tachyon = "type.googleapis.com/google.internal.communications.instantmessaging.v1.TachyonError"
 	var fields []json.RawMessage

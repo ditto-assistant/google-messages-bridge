@@ -161,3 +161,13 @@ func TestNormalizeAttachmentOnlyMessage(t *testing.T) {
 		t.Fatalf("repeated parts = %q (ok=%v), want A\\nB\\nA", repGot.Text, ok)
 	}
 }
+
+func TestMarkedUnreadIsNotAMessageTimestamp(t *testing.T) {
+	thread, ok := normalizeConversation(&gmproto.Conversation{
+		ConversationID:        "thread",
+		MarkedUnreadTimestamp: 1700000000000000,
+	}, false)
+	if !ok || !thread.LastMessageAt.Equal(time.Unix(0, 0)) {
+		t.Fatalf("unexpected last message time %v (ok=%v)", thread.LastMessageAt, ok)
+	}
+}

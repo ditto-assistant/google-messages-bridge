@@ -25,15 +25,14 @@ func pairingDenial(err error) string {
 	if req == nil || req.URL == nil || req.URL.String() != util.SignInGaiaURL {
 		return ""
 	}
-	if requiresVerification(failure.Body) {
+	if errors.Is(err, events.ErrAttestationRequired) || requiresVerification(failure.Body) {
 		return securityCheck
 	}
 	return lookupDenied
 }
 
-// The pinned libgm drops ErrorClass field 2. Follow mautrix/gmessages#195
-// until the next stable release exposes ErrAttestationRequired. Never infer
-// this from the permission message shared with other 403s.
+// Fall back to the bounded wire representation for unparsed HTTP errors.
+// Never infer this from the permission message shared with other 403s.
 func requiresVerification(body []byte) bool {
 	const tachyon = "type.googleapis.com/google.internal.communications.instantmessaging.v1.TachyonError"
 	var fields []json.RawMessage

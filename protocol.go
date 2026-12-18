@@ -122,6 +122,11 @@ type libGMProtocol struct {
 }
 
 func newLibGMProtocol(logger zerolog.Logger) *libGMProtocol {
+	// libgm v0.2612.0 includes HTTP response bodies at debug and trace.
+	// Keep those out of diagnostics even when bridge debugging is enabled.
+	if logger.GetLevel() < zerolog.InfoLevel {
+		logger = logger.Level(zerolog.InfoLevel)
+	}
 	return &libGMProtocol{logger: logger}
 }
 
@@ -166,7 +171,7 @@ func (p *libGMProtocol) startGooglePairing(ctx context.Context, cookies map[stri
 	// Long-polling during emoji confirmation must outlive the initial /v1/connect
 	// request context, which is cancelled as soon as the emoji challenge is returned.
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), pairingTTL)
-	emoji, session, err := client.StartGaiaPairing(ctx, bgCtx)
+	emoji, session, err := client.StartGaiaPairing(ctx, bgCtx, nil)
 	if err != nil {
 		client.Disconnect()
 		bgCancel()

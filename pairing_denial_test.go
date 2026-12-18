@@ -50,3 +50,40 @@ func TestGooglePairingDenial(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedVerificationDenialWithoutBody(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, util.SignInGaiaURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := events.ErrAttestationRequired
+	failure.HTTP = &events.HTTPError{Resp: &http.Response{StatusCode: http.StatusForbidden, Request: req}}
+	if got := pairingDenial(fmt.Errorf("lookup: %w", failure)); got != securityCheck {
+		t.Fatalf("typed verification denial = %q", got)
+	}
+	req.URL.Path = "/web/config"
+	if got := pairingDenial(failure); got != "" {
+		t.Fatalf("misclassified config denial = %q", got)
+	}
+}
+
+func TestLibGMLoggerExcludesResponseBodyLevels(t *testing.T) {
+	for _, level := range []zerolog.Level{zerolog.TraceLevel, zerolog.DebugLevel, zerolog.InfoLevel, zerolog.WarnLevel, zerolog.Disabled} {
+		parent := zerolog.New(&bytes.Buffer{}).Level(level)
+		if got := newLibGMProtocol(parent).logger.GetLevel(); got != max(level, zerolog.InfoLevel) || parent.GetLevel() != level {
+			t.Fatalf("parent %v became %v, libgm %v", level, parent.GetLevel(), got)
+		}
+	}
+}
+
+func TestUnexpectedPairingFailureRedactsProviderDetail(t *testing.T) {
+	var logs bytes.Buffer
+	srv, err := newServer(testToken, &fakeProtocol{startErr: fmt.Errorf("private provider detail")}, zerolog.New(&logs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := callJSON(t, srv, "/v1/connect", map[string]any{"credentials": map[string]string{"cookies": `{"SID":"private"}`}})
+	if result.Code != http.StatusBadGateway || !strings.Contains(logs.String(), "failed to start Google Messages pairing") || strings.Contains(result.Body.String()+logs.String(), "private") {
+		t.Fatal("unsafe or missing pairing failure diagnostic")
+	}
+}

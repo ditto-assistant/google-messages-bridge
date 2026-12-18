@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,29 +62,34 @@ func TestPairedDeviceNameIsDitto(t *testing.T) {
 }
 
 type fakeGMSyncClient struct {
-	byFolder     map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation
-	byID         map[string]*gmproto.Conversation
-	getErr       map[string]error
-	fetchErr     map[string]error
-	messages     map[string][]*gmproto.Message
-	cursors      map[string]*gmproto.Cursor
-	fetchFn      func(id string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
-	fetchedIDs   []string
+	mu            sync.Mutex
+	byFolder      map[gmproto.ListConversationsRequest_Folder][]*gmproto.Conversation
+	byID          map[string]*gmproto.Conversation
+	getErr        map[string]error
+	fetchErr      map[string]error
+	messages      map[string][]*gmproto.Message
+	cursors       map[string]*gmproto.Cursor
+	fetchFn       func(id string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
+	fetchedIDs    []string
 	listedFolders []gmproto.ListConversationsRequest_Folder
-	sendStatus   gmproto.SendMessageResponse_Status
-	lastSendReq  *gmproto.SendMessageRequest
-	downloadData []byte
-	downloadErr  error
-	uploadErr    error
-	getCalls     []string
+	sendStatus    gmproto.SendMessageResponse_Status
+	lastSendReq   *gmproto.SendMessageRequest
+	downloadData  []byte
+	downloadErr   error
+	uploadErr     error
+	getCalls      []string
 }
 
 func (f *fakeGMSyncClient) ListConversations(_ context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.listedFolders = append(f.listedFolders, req.GetFolder())
 	return &gmproto.ListConversationsResponse{Conversations: f.byFolder[req.GetFolder()]}, nil
 }
 
 func (f *fakeGMSyncClient) GetConversation(_ context.Context, id string) (*gmproto.Conversation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.getCalls = append(f.getCalls, id)
 	if err := f.getErr[id]; err != nil {
 		return nil, err
@@ -91,14 +98,20 @@ func (f *fakeGMSyncClient) GetConversation(_ context.Context, id string) (*gmpro
 }
 
 func (f *fakeGMSyncClient) FetchMessages(_ context.Context, id string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+	f.mu.Lock()
 	f.fetchedIDs = append(f.fetchedIDs, id)
-	if f.fetchFn != nil {
-		return f.fetchFn(id, count, cursor)
+	fetchFn := f.fetchFn
+	fetchErr := f.fetchErr[id]
+	msgs := f.messages[id]
+	cur := f.cursors[id]
+	f.mu.Unlock()
+	if fetchFn != nil {
+		return fetchFn(id, count, cursor)
 	}
-	if err := f.fetchErr[id]; err != nil {
-		return nil, err
+	if fetchErr != nil {
+		return nil, fetchErr
 	}
-	return &gmproto.ListMessagesResponse{Messages: f.messages[id], Cursor: f.cursors[id]}, nil
+	return &gmproto.ListMessagesResponse{Messages: msgs, Cursor: cur}, nil
 }
 
 func (f *fakeGMSyncClient) SendMessage(_ context.Context, req *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error) {
@@ -1049,5 +1062,398 @@ func TestDefaultSyncPreservesUndeliveredLiveMessagesAndGuardsMidPageLimit(t *tes
 	}
 	if stuckCalls > 2 {
 		t.Fatalf("stuck cursor caused %d FetchMessages calls, want <= 2", stuckCalls)
+	}
+}
+
+type barrierGMClient struct {
+	fakeGMSyncClient
+	onList  func(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
+	onGet   func(ctx context.Context, id string) (*gmproto.Conversation, error)
+	onFetch func(ctx context.Context, id string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error)
+}
+
+func (b *barrierGMClient) ListConversations(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	if b.onList != nil {
+		return b.onList(ctx, req)
+	}
+	return b.fakeGMSyncClient.ListConversations(ctx, req)
+}
+
+func (b *barrierGMClient) GetConversation(ctx context.Context, id string) (*gmproto.Conversation, error) {
+	if b.onGet != nil {
+		return b.onGet(ctx, id)
+	}
+	return b.fakeGMSyncClient.GetConversation(ctx, id)
+}
+
+func (b *barrierGMClient) FetchMessages(ctx context.Context, id string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+	if b.onFetch != nil {
+		return b.onFetch(ctx, id, count, cursor)
+	}
+	return b.fakeGMSyncClient.FetchMessages(ctx, id, count, cursor)
+}
+
+func TestFetchThreadMessagesParallelizesMetadataAndMessagesOnCacheMiss(t *testing.T) {
+	now := time.Now().UTC()
+	getStarted := make(chan struct{})
+	fetchStarted := make(chan struct{})
+	release := make(chan struct{})
+
+	client := &barrierGMClient{
+		onGet: func(ctx context.Context, id string) (*gmproto.Conversation, error) {
+			close(getStarted)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &gmproto.Conversation{
+				ConversationID:       id,
+				Name:                 "Parallel Friend",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}, nil
+		},
+		onFetch: func(ctx context.Context, id string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			close(fetchStarted)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{{
+					MessageID:      "m-par-1",
+					ConversationID: id,
+					Timestamp:      now.UnixMicro(),
+					MessageInfo: []*gmproto.MessageInfo{{
+						Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Parallel"}},
+					}},
+				}},
+			}, nil
+		},
+	}
+
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	var msgs []rawMessage
+	var thread *conversationThread
+	go func() {
+		var err error
+		msgs, thread, _, _, err = sess.FetchThreadMessages(ctx, "conv-par", "", 50)
+		done <- err
+	}()
+
+	// Both RPCs must enter concurrently before either finishes.
+	select {
+	case <-getStarted:
+	case <-ctx.Done():
+		t.Fatal("GetConversation did not start")
+	}
+	select {
+	case <-fetchStarted:
+	case <-ctx.Done():
+		t.Fatal("FetchMessages did not run concurrently with GetConversation")
+	}
+	close(release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("FetchThreadMessages failed: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "m-par-1" || thread == nil || thread.ThreadName != "Parallel Friend" {
+		t.Fatalf("unexpected result: msgs=%+v thread=%+v", msgs, thread)
+	}
+}
+
+func TestFetchThreadMessagesDoesNotBlockBehindLiveSync(t *testing.T) {
+	now := time.Now().UTC()
+	syncInFlight := make(chan struct{})
+	releaseSync := make(chan struct{})
+
+	client := &barrierGMClient{
+		onList: func(ctx context.Context, _ *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+			close(syncInFlight)
+			select {
+			case <-releaseSync:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{{
+					ConversationID:       "conv-bg",
+					Name:                 "Background",
+					Status:               gmproto.ConversationStatus_ACTIVE,
+					LastMessageTimestamp: now.UnixMicro(),
+				}},
+			}, nil
+		},
+		onGet: func(_ context.Context, id string) (*gmproto.Conversation, error) {
+			return &gmproto.Conversation{
+				ConversationID:       id,
+				Name:                 "Tapped Thread",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}, nil
+		},
+		onFetch: func(_ context.Context, id string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{{
+					MessageID:      "m-tap-1",
+					ConversationID: id,
+					Timestamp:      now.UnixMicro(),
+					MessageInfo: []*gmproto.MessageInfo{{
+						Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Instant tap"}},
+					}},
+				}},
+			}, nil
+		},
+	}
+
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	syncDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := sess.Sync(ctx, syncCursor{Version: cursorVersion, Phase: cursorPhaseLive}, nil, 100, syncModeLive)
+		syncDone <- err
+	}()
+
+	<-syncInFlight
+	// FetchThreadMessages must complete while Sync is still blocked in ListConversations.
+	msgs, _, _, _, err := sess.FetchThreadMessages(ctx, "conv-tap", "", 50)
+	if err != nil {
+		t.Fatalf("FetchThreadMessages blocked or failed while Sync in flight: %v", err)
+	}
+	if len(msgs) != 1 || msgs[0].MessageID != "m-tap-1" {
+		t.Fatalf("msgs = %+v, want m-tap-1", msgs)
+	}
+	close(releaseSync)
+	if err := <-syncDone; err != nil {
+		t.Fatalf("Sync failed: %v", err)
+	}
+}
+
+func TestWarmCatalogSyncParallelizesInboxAndArchiveWithInboxPrecedence(t *testing.T) {
+	now := time.Now().UTC()
+	inboxStarted := make(chan struct{}, 2)
+	archiveStarted := make(chan struct{}, 2)
+	releaseWarm := make(chan struct{})
+	var callNum int
+	var mu sync.Mutex
+
+	client := &barrierGMClient{
+		onList: func(ctx context.Context, req *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+			mu.Lock()
+			callNum++
+			n := callNum
+			mu.Unlock()
+			// Calls 1-2 are the initial cold pass; calls 3-4 are the warm parallel pass.
+			if n > 2 {
+				if req.GetFolder() == gmproto.ListConversationsRequest_INBOX {
+					inboxStarted <- struct{}{}
+				} else {
+					archiveStarted <- struct{}{}
+				}
+				select {
+				case <-releaseWarm:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if req.GetFolder() == gmproto.ListConversationsRequest_INBOX {
+				return &gmproto.ListConversationsResponse{
+					Conversations: []*gmproto.Conversation{{
+						ConversationID:       "conv-dup",
+						Name:                 "Inbox Version",
+						Status:               gmproto.ConversationStatus_ACTIVE,
+						LastMessageTimestamp: now.UnixMicro(),
+					}},
+				}, nil
+			}
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{
+					{
+						ConversationID:       "conv-dup",
+						Name:                 "Stale Archive Copy",
+						Status:               gmproto.ConversationStatus_ARCHIVED,
+						LastMessageTimestamp: now.Add(-time.Hour).UnixMicro(),
+					},
+					{
+						ConversationID:       "conv-arch-only",
+						Name:                 "Archived Only",
+						Status:               gmproto.ConversationStatus_ARCHIVED,
+						LastMessageTimestamp: now.Add(-2 * time.Hour).UnixMicro(),
+					},
+				},
+			}, nil
+		},
+	}
+
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Cold pass initializes listedOnce sequentially.
+	if _, _, _, err := sess.Sync(ctx, syncCursor{}, nil, 50, syncModeCatalog); err != nil {
+		t.Fatalf("cold catalog sync failed: %v", err)
+	}
+
+	// Warm pass must issue INBOX and ARCHIVE concurrently while preserving INBOX precedence.
+	done := make(chan []conversationThread, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		_, threads, _, err := sess.Sync(ctx, syncCursor{}, nil, 50, syncModeCatalog)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		done <- threads
+	}()
+
+	select {
+	case <-inboxStarted:
+	case <-ctx.Done():
+		t.Fatal("warm INBOX ListConversations did not start")
+	}
+	select {
+	case <-archiveStarted:
+	case <-ctx.Done():
+		t.Fatal("warm ARCHIVE ListConversations did not run concurrently with INBOX")
+	}
+	close(releaseWarm)
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("warm catalog sync failed: %v", err)
+	case threads := <-done:
+		if len(threads) != 2 {
+			t.Fatalf("threads = %d, want 2", len(threads))
+		}
+		if threads[0].ThreadID != "conv-dup" || threads[0].Archived || threads[0].ThreadName != "Inbox Version" {
+			t.Fatalf("INBOX precedence lost: threads[0]=%+v", threads[0])
+		}
+		if threads[1].ThreadID != "conv-arch-only" || !threads[1].Archived {
+			t.Fatalf("archived thread missing: threads[1]=%+v", threads[1])
+		}
+	}
+}
+
+func TestLiveSyncYieldsToInteractiveThreadFetchWithoutSkippingThreads(t *testing.T) {
+	now := time.Now().UTC()
+	var liveFetches atomic.Int32
+	fetch1Started := make(chan struct{})
+	releaseFetch1 := make(chan struct{})
+	tapStarted := make(chan struct{})
+	releaseTap := make(chan struct{})
+
+	client := &barrierGMClient{
+		onList: func(_ context.Context, _ *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+			return &gmproto.ListConversationsResponse{
+				Conversations: []*gmproto.Conversation{
+					{
+						ConversationID:       "conv-1",
+						Name:                 "First",
+						Status:               gmproto.ConversationStatus_ACTIVE,
+						LastMessageTimestamp: now.Add(-2 * time.Second).UnixMicro(),
+					},
+					{
+						ConversationID:       "conv-2",
+						Name:                 "Second",
+						Status:               gmproto.ConversationStatus_ACTIVE,
+						LastMessageTimestamp: now.Add(-1 * time.Second).UnixMicro(),
+					},
+				},
+			}, nil
+		},
+		onGet: func(_ context.Context, id string) (*gmproto.Conversation, error) {
+			return &gmproto.Conversation{
+				ConversationID:       id,
+				Name:                 "Tapped",
+				Status:               gmproto.ConversationStatus_ACTIVE,
+				LastMessageTimestamp: now.UnixMicro(),
+			}, nil
+		},
+		onFetch: func(ctx context.Context, id string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+			if id == "conv-tap" {
+				close(tapStarted)
+				select {
+				case <-releaseTap:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return &gmproto.ListMessagesResponse{
+					Messages: []*gmproto.Message{{
+						MessageID:      "m-tap",
+						ConversationID: id,
+						Timestamp:      now.UnixMicro(),
+						MessageInfo: []*gmproto.MessageInfo{{
+							Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "Tapped"}},
+						}},
+					}},
+				}, nil
+			}
+			liveFetches.Add(1)
+			if id == "conv-1" {
+				close(fetch1Started)
+				select {
+				case <-releaseFetch1:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &gmproto.ListMessagesResponse{
+				Messages: []*gmproto.Message{{
+					MessageID:      "m-" + id,
+					ConversationID: id,
+					Timestamp:      now.UnixMicro(),
+					MessageInfo: []*gmproto.MessageInfo{{
+						Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: id}},
+					}},
+				}},
+			}, nil
+		},
+	}
+
+	sess := &libGMSession{client: client, logger: zerolog.Nop()}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	type syncRes struct {
+		msgs []rawMessage
+		cur  syncCursor
+		err  error
+	}
+	syncCh := make(chan syncRes, 1)
+	go func() {
+		msgs, _, cur, err := sess.Sync(ctx, syncCursor{Version: cursorVersion, Phase: cursorPhaseLive}, nil, 100, syncModeLive)
+		syncCh <- syncRes{msgs: msgs, cur: cur, err: err}
+	}()
+
+	<-fetch1Started
+	tapErr := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := sess.FetchThreadMessages(ctx, "conv-tap", "", 50)
+		tapErr <- err
+	}()
+	<-tapStarted
+	close(releaseFetch1)
+
+	res := <-syncCh
+	close(releaseTap)
+	if err := <-tapErr; err != nil {
+		t.Fatalf("FetchThreadMessages failed: %v", err)
+	}
+	if res.err != nil {
+		t.Fatalf("live Sync failed: %v", res.err)
+	}
+	if got := liveFetches.Load(); got != 1 {
+		t.Fatalf("live Sync fetched %d conversations while tap was active, want 1", got)
+	}
+	if len(res.cur.ConversationIDs) != 1 || res.cur.ConversationIDs[0] != "conv-2" {
+		t.Fatalf("yielded cursor did not preserve remaining conversation conv-2: %+v", res.cur)
 	}
 }

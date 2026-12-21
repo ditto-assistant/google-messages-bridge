@@ -88,6 +88,15 @@ type bridgeSession interface {
 	Close()
 }
 
+// sessionRefresher is an optional bridgeSession capability: the session can
+// report an updated opaque session string after Google rotated its cookies
+// (the bridge-side port of mautrix/gmessages PR #219). The caller persists
+// the refreshed blob in place of the one it presented; sessions that cannot
+// detect rotation simply do not implement it.
+type sessionRefresher interface {
+	RefreshedSession() (string, bool)
+}
+
 type protocol interface {
 	StartPairing(context.Context, pairingMethod, map[string]string) (pairing, error)
 	OpenSession(context.Context, string) (bridgeSession, error)

@@ -299,7 +299,9 @@ func (s *server) handleSync(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save sync position"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "threads": threads, "nextCursor": nextValue})
+	response := map[string]any{"messages": messages, "threads": threads, "nextCursor": nextValue}
+	addRefreshedSession(response, bridge)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *server) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
@@ -353,6 +355,7 @@ func (s *server) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
 	if thread != nil {
 		response["thread"] = thread
 	}
+	addRefreshedSession(response, bridge)
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -411,7 +414,9 @@ func (s *server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeUpstreamError(w, err, "send failed; ensure the Android phone is online and Google Messages is the default SMS app")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"message": message})
+	response := map[string]any{"message": message}
+	addRefreshedSession(response, bridge)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
@@ -495,6 +500,25 @@ func writeUpstreamError(w http.ResponseWriter, err error, fallbackMessage string
 		return
 	}
 	writeJSON(w, http.StatusBadGateway, map[string]string{"error": fallbackMessage})
+}
+
+func refreshedSessionValue(session bridgeSession) (string, bool) {
+	refresher, ok := session.(sessionRefresher)
+	if !ok {
+		return "", false
+	}
+	return refresher.RefreshedSession()
+}
+
+// addRefreshedSession attaches the caller-persistable session blob to a
+// success response when the live session observed Google rotating its
+// cookies. Sessions that stream raw bytes (media download) have no JSON
+// envelope to carry it, so rotation detection there relies on the next JSON
+// endpoint call instead.
+func addRefreshedSession(response map[string]any, session bridgeSession) {
+	if refreshed, changed := refreshedSessionValue(session); changed {
+		response["refreshedSession"] = refreshed
+	}
 }
 
 func (s *server) getSession(ctx context.Context, opaque string) (bridgeSession, error) {

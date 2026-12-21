@@ -330,6 +330,13 @@ type libGMSession struct {
 	once   sync.Once
 	dead   atomic.Bool
 
+	// auth is the live auth data backing client. libgm applies Google's
+	// Set-Cookie updates to it in place, so RefreshedSession compares it
+	// against baselineCookies, the snapshot taken when the session was opened
+	// from the caller's stored blob, to surface rotated cookies.
+	auth            *libgm.AuthData
+	baselineCookies map[string]string
+
 	activeThreadFetches atomic.Int32
 	listedOnce          bool
 
@@ -411,7 +418,13 @@ func (p *libGMProtocol) OpenSession(ctx context.Context, opaque string) (bridgeS
 	// Pooled sessions outlive the HTTP request that opened them; tie the
 	// long-polling loop to a session-scoped context cancelled in Close().
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
-	sess := &libGMSession{client: client, cancel: sessionCancel, logger: p.logger}
+	sess := &libGMSession{
+		client:          client,
+		cancel:          sessionCancel,
+		logger:          p.logger,
+		auth:            auth,
+		baselineCookies: snapshotCookies(auth.Cookies),
+	}
 	if err := connectAndWaitForSessionWithEvents(ctx, sessionCtx, client, 30*time.Second, sess.handleLiveEvent); err != nil {
 		client.Disconnect()
 		sessionCancel()

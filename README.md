@@ -52,6 +52,20 @@ authenticated endpoints are `POST /v1/connect`, `POST /v1/sync`,
 wire format is documented in Ditto backend's
 `docs/google-messages-bridge-api.md`.
 
+Successful `sync`, `thread-messages`, and `send` responses may carry an
+optional `refreshedSession` string: Google rotates session cookies on its
+responses, and the bridge surfaces the re-serialized session blob whenever
+the live cookies no longer match the ones the presented session was opened
+with. Callers should persist the refreshed blob in place of the stored one
+(and keep using it for later requests); ignoring it is safe, but rotation
+then only survives until the bridge restarts or the session idles out.
+`media/download` streams raw bytes and cannot carry the field, so rotation
+observed during a download is reported by the next JSON-endpoint response.
+The field is the bridge-side port of
+[mautrix/gmessages PR #219](https://github.com/mautrix/gmessages/pull/219);
+a future libgm release with that change may replace the polling with its
+`events.CookiesUpdated` event.
+
 ## Local development
 
 ```sh

@@ -88,6 +88,24 @@ device verification during phone lookup (403, code 49), the bridge reports
 that requirement separately from a generic lookup denial and stops. A
 successful Google account sign-in alone does not establish a paired session.
 
+#### Upstream pre-pairing HMAC fix (mautrix/gmessages#228) — not yet adopted
+
+mautrix/gmessages PR #228 teaches the library to ignore HMAC decrypt
+failures for messages whose `startExecute` timestamp precedes
+`AuthData.DestPairedAt`, so queued pre-pairing traffic can no longer trip the
+fatal 20-consecutive-failure limit (`ErrPairingKeysRejected`). That logic is
+unexported library internals: pinned v0.2612.0 offers no public API to
+suppress, observe, or reclassify those failures, and the bridge cannot reach
+message decryption, so the behavior is pinned as observed in
+`compat_gmessages_hmacpair_test.go` rather than reimplemented. Until a
+mautrix-gmessages release containing #228 is adopted, a freshly paired session
+that receives at least 20 undecryptable pre-pairing messages in a row dies
+with an `ErrPairingKeysRejected` listener error; dead sessions are evicted and
+rebuilt automatically on the next request, so callers should retry the
+request (and re-pair only if the error persists). The fixture's pre-pairing
+assertion intentionally fails once the fix lands — that is the upgrade switch
+signal. See the fixture header for the full missing-API list.
+
 The library logger is limited to info or higher because its verbose HTTP
 logs can include response bodies. Bridge pairing diagnostics use bounded
 error categories. Keep credentials, provider responses and user messages
